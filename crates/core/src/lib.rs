@@ -2,9 +2,9 @@ pub mod models;
 pub mod session;
 
 pub use models::{
-    default_highlight_rules, AuthMethod, ForwardType, Group, HighlightRule, Host, HostExtraConfig,
-    KnownHost, LocalEditor, LoginScriptStep, PortForwardRule, Protocol, Snippet, SshKeyMeta, Tag,
-    TerminalPrefs,
+    default_highlight_rules, AccentColor, AuthMethod, ForwardType, Group, HighlightRule, Host,
+    HostExtraConfig, HostViewMode, KnownHost, LocalEditor, LoginScriptStep, PortForwardRule,
+    Protocol, Snippet, SshKeyMeta, Tag, TerminalPrefs,
 };
 pub use session::{
     CoreError, CoreResult, SessionBackend, SessionEvent, SessionId, SessionState, SessionTarget,
@@ -120,6 +120,8 @@ mod tests {
         assert!(default_prefs.right_click_paste);
         assert!(default_prefs.cmd_click_url);
         assert!(default_prefs.highlight_enabled);
+        assert!(default_prefs.auto_check_updates);
+        assert_eq!(default_prefs.skipped_update_version, None);
         assert_eq!(default_prefs.local_editor, LocalEditor::SystemDefault);
         assert_eq!(default_prefs.local_editor.macos_app_name(), None);
         assert_eq!(LocalEditor::VsCode.macos_app_name(), Some("Visual Studio Code"));
@@ -152,5 +154,28 @@ mod tests {
         assert!(!step.is_regex);
         assert!(step.append_newline);
         assert_eq!(step.timeout_secs, 15);
+    }
+
+    #[test]
+    fn legacy_host_extra_config_and_terminal_prefs_defaults() {
+        let legacy_extra: HostExtraConfig =
+            serde_json::from_str(r#"{"startup_cmd":"uname -a"}"#)
+                .expect("deserialize legacy HostExtraConfig");
+        assert!(!legacy_extra.pinned);
+
+        let legacy_prefs: TerminalPrefs =
+            serde_json::from_str(r#"{"copy_on_select":false}"#)
+                .expect("deserialize legacy TerminalPrefs");
+        assert!(!legacy_prefs.copy_on_select);
+        assert_eq!(legacy_prefs.accent_color, AccentColor::SolarAmber);
+        assert_eq!(legacy_prefs.host_view_mode, HostViewMode::Grid);
+        assert!(legacy_prefs.auto_check_updates);
+        assert_eq!(legacy_prefs.skipped_update_version, None);
+
+        assert_eq!(AccentColor::ALL.len(), 4);
+        assert_eq!(AccentColor::SolarAmber.label(), "Solar Amber");
+        assert_eq!(AccentColor::OceanBlue.label(), "Ocean Blue");
+        assert_eq!(AccentColor::Emerald.label(), "Emerald");
+        assert_eq!(AccentColor::Violet.label(), "Violet");
     }
 }

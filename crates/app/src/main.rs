@@ -3,9 +3,9 @@ use gpui::{
     WindowBounds, WindowOptions, point, px, size,
 };
 use tc_ui::{
-    AppShell, CloseTab, Copy, Cut, LockVault, NewSftpTab, NewTab, Paste, Quit, Redo, SelectAll,
-    SplitHorizontal, SplitVertical, ToggleBroadcast, ToggleQuickConnect, ToggleSidebar,
-    ToggleTheme, Undo,
+    AppShell, CheckForUpdates, CloseTab, Copy, Cut, LockVault, NewSftpTab, NewTab, Paste, Quit,
+    Redo, SelectAll, SplitHorizontal, SplitVertical, ToggleBroadcast, ToggleQuickConnect,
+    ToggleSidebar, ToggleTheme, Undo,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -36,6 +36,7 @@ fn main() {
             Menu {
                 name: "SunTerm".into(),
                 items: vec![
+                    MenuItem::action("Check for Updates...", CheckForUpdates),
                     MenuItem::action("Toggle Theme", ToggleTheme),
                     MenuItem::action("Lock Vault", LockVault),
                     MenuItem::separator(),

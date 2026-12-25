@@ -5863,7 +5863,7 @@ dependencies = [
 
 [[package]]
 name = "tc-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -5875,7 +5875,7 @@ dependencies = [
 
 [[package]]
 name = "tc-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -5887,7 +5887,7 @@ dependencies = [
 
 [[package]]
 name = "tc-protocols"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "portable-pty",
@@ -5902,7 +5902,7 @@ dependencies = [
 
 [[package]]
 name = "tc-sftp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5920,7 +5920,7 @@ dependencies = [
 
 [[package]]
 name = "tc-ssh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5940,7 +5940,7 @@ dependencies = [
 
 [[package]]
 name = "tc-terminal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "flume",
@@ -5955,12 +5955,15 @@ dependencies = [
 
 [[package]]
 name = "tc-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "dirs",
  "flume",
  "gpui",
+ "hex",
+ "serde_json",
+ "sha2",
  "tc-core",
  "tc-protocols",
  "tc-sftp",
@@ -5974,7 +5977,7 @@ dependencies = [
 
 [[package]]
 name = "tc-vault"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",

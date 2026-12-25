@@ -8,9 +8,17 @@ BIN_NAME="sunterm"
 DIST_DIR="${ROOT_DIR}/dist"
 APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 DMG_PATH="${DIST_DIR}/${APP_NAME}-arm64.dmg"
+ZIP_PATH="${DIST_DIR}/${APP_NAME}-arm64.zip"
+CHECKSUMS_PATH="${DIST_DIR}/SHA256SUMS.txt"
 DMG_STAGING="${DIST_DIR}/dmg-staging"
 
-echo "==> Building release binary for ${TARGET}..."
+VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}' "${ROOT_DIR}/Cargo.toml" | head -n1)"
+if [[ -z "${VERSION}" ]]; then
+    echo "error: could not read version from Cargo.toml" >&2
+    exit 1
+fi
+
+echo "==> Building ${APP_NAME} v${VERSION} release binary for ${TARGET}..."
 cargo build --release --target "${TARGET}" --bin "${BIN_NAME}"
 
 BIN_PATH="${ROOT_DIR}/target/${TARGET}/release/${BIN_NAME}"
@@ -20,12 +28,13 @@ if [[ ! -f "${BIN_PATH}" ]]; then
 fi
 
 echo "==> Assembling ${APP_BUNDLE}..."
-rm -rf "${APP_BUNDLE}" "${DMG_PATH}" "${DMG_STAGING}"
+rm -rf "${APP_BUNDLE}" "${DMG_PATH}" "${ZIP_PATH}" "${CHECKSUMS_PATH}" "${DMG_STAGING}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/${BIN_NAME}"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/${BIN_NAME}"
 cp "${ROOT_DIR}/assets/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_BUNDLE}/Contents/Info.plist"
 printf 'APPL????' > "${APP_BUNDLE}/Contents/PkgInfo"
 
 if [[ -f "${ROOT_DIR}/assets/SunTerm.icns" ]]; then
@@ -37,6 +46,9 @@ codesign --force --deep --sign - \
     --entitlements "${ROOT_DIR}/assets/Entitlements.plist" \
     "${APP_BUNDLE}"
 codesign --verify --verbose=2 "${APP_BUNDLE}"
+
+echo "==> Packaging ${ZIP_PATH}..."
+ditto -c -k --keepParent "${APP_BUNDLE}" "${ZIP_PATH}"
 
 echo "==> Packaging ${DMG_PATH}..."
 mkdir -p "${DMG_STAGING}"
@@ -52,6 +64,12 @@ hdiutil create \
 
 rm -rf "${DMG_STAGING}"
 
+echo "==> Generating ${CHECKSUMS_PATH}..."
+(cd "${DIST_DIR}" && shasum -a 256 "${APP_NAME}-arm64.zip" "${APP_NAME}-arm64.dmg" > SHA256SUMS.txt)
+
 echo "==> Done:"
-echo "    App: ${APP_BUNDLE}"
-echo "    DMG: ${DMG_PATH}"
+echo "    Version: ${VERSION}"
+echo "    App:     ${APP_BUNDLE}"
+echo "    ZIP:     ${ZIP_PATH}"
+echo "    DMG:     ${DMG_PATH}"
+echo "    Sums:    ${CHECKSUMS_PATH}"

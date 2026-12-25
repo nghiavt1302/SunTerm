@@ -89,17 +89,30 @@ pub fn build_palette_items(
         }
     }
 
-    for host in hosts {
-        let searchable = format!(
-            "{} {} {} {}",
-            host.label,
-            host.hostname.as_deref().unwrap_or(""),
-            host.username.as_deref().unwrap_or(""),
-            host.tags.join(" ")
-        );
-        if fuzzy_match(&searchable, trimmed) {
-            items.push(PaletteItem::Host(host.clone()));
-        }
+    let mut matching_hosts: Vec<&Host> = hosts
+        .iter()
+        .filter(|host| {
+            let searchable = format!(
+                "{} {} {} {}",
+                host.label,
+                host.hostname.as_deref().unwrap_or(""),
+                host.username.as_deref().unwrap_or(""),
+                host.tags.join(" ")
+            );
+            fuzzy_match(&searchable, trimmed)
+        })
+        .collect();
+
+    matching_hosts.sort_by(|a, b| {
+        b.extra_config
+            .pinned
+            .cmp(&a.extra_config.pinned)
+            .then_with(|| b.last_connected.cmp(&a.last_connected))
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+    });
+
+    for host in matching_hosts {
+        items.push(PaletteItem::Host(host.clone()));
     }
 
     for snippet in snippets {
@@ -147,5 +160,64 @@ mod tests {
 
         let items = build_palette_items("deploy@10.0.0.1:2222", &[], &[]);
         assert!(matches!(items.first(), Some(PaletteItem::QuickSsh(_))));
+    }
+
+    #[test]
+    fn palette_hosts_sorted_by_pinned_then_recent_then_label() {
+        use tc_core::{HostExtraConfig, Protocol};
+        use uuid::Uuid;
+
+        let make_host = |label: &str, pinned: bool, last_connected: Option<i64>| Host {
+            id: Uuid::now_v7(),
+            group_id: None,
+            label: label.into(),
+            protocol: Protocol::Ssh,
+            hostname: Some("10.0.0.1".into()),
+            port: Some(22),
+            username: Some("root".into()),
+            auth_method: None,
+            ssh_key_id: None,
+            jump_host_id: None,
+            tags: Vec::new(),
+            extra_config: HostExtraConfig {
+                pinned,
+                ..Default::default()
+            },
+            last_connected,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        let hosts = vec![
+            make_host("zeta", false, None),
+            make_host("alpha", false, None),
+            make_host("recent-old", false, Some(100)),
+            make_host("recent-new", false, Some(500)),
+            make_host("pin-none", true, None),
+            make_host("pin-recent", true, Some(200)),
+            make_host("Pin-Alpha", true, None),
+        ];
+
+        let items = build_palette_items("", &hosts, &[]);
+        let host_labels: Vec<String> = items
+            .into_iter()
+            .filter_map(|item| match item {
+                PaletteItem::Host(h) => Some(h.label),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            host_labels,
+            vec![
+                "pin-recent",
+                "Pin-Alpha",
+                "pin-none",
+                "recent-new",
+                "recent-old",
+                "alpha",
+                "zeta",
+            ]
+        );
     }
 }

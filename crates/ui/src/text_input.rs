@@ -5,7 +5,7 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Render, ShapedLine, SharedString, Styled, TextAlign,
-    TextRun, Window, canvas, div, fill, point, px, size,
+    TextRun, Window, canvas, div, fill, point, prelude::FluentBuilder, px, size,
 };
 
 use crate::actions::{Copy, Cut, Paste, SelectAll};
@@ -452,11 +452,17 @@ pub struct TextInput {
     placeholder: SharedString,
     buffer: TextBuffer,
     password: bool,
+    reveal_password: bool,
     dragging: bool,
     layout_state: Rc<RefCell<TextLayoutState>>,
     on_submit: Option<SubmitCallback>,
     on_change: Option<ChangeCallback>,
     on_escape: Option<EscapeCallback>,
+    on_tab: Option<EscapeCallback>,
+    on_shift_tab: Option<EscapeCallback>,
+    on_cmd_enter: Option<EscapeCallback>,
+    on_arrow_up: Option<EscapeCallback>,
+    on_arrow_down: Option<EscapeCallback>,
 }
 
 impl TextInput {
@@ -472,11 +478,17 @@ impl TextInput {
             placeholder: placeholder.into(),
             buffer: TextBuffer::new(),
             password,
+            reveal_password: false,
             dragging: false,
             layout_state: Rc::new(RefCell::new(TextLayoutState::default())),
             on_submit: None,
             on_change: None,
             on_escape: None,
+            on_tab: None,
+            on_shift_tab: None,
+            on_cmd_enter: None,
+            on_arrow_up: None,
+            on_arrow_down: None,
         }
     }
 
@@ -503,6 +515,31 @@ impl TextInput {
 
     pub fn on_escape(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_escape = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_tab(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_tab = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_shift_tab(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_shift_tab = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_cmd_enter(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_cmd_enter = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_arrow_up(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_arrow_up = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_arrow_down(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_arrow_down = Some(Rc::new(cb));
         self
     }
 
@@ -549,6 +586,10 @@ impl TextInput {
         }
     }
 
+    fn mask_password(&self) -> bool {
+        self.password && !self.reveal_password
+    }
+
     fn index_for_mouse_x(&self, mouse_x: Pixels) -> usize {
         if self.buffer.is_empty() {
             return 0;
@@ -560,7 +601,7 @@ impl TextInput {
         let local_x = (mouse_x - layout.text_origin_x + layout.scroll_offset_x).max(px(0.0));
         let display_idx = shaped.closest_index_for_x(local_x);
         self.buffer
-            .value_index_for_display_index(display_idx, self.password)
+            .value_index_for_display_index(display_idx, self.mask_password())
     }
 
     fn do_select_all(&mut self, cx: &mut Context<Self>) {
@@ -750,6 +791,19 @@ impl TextInput {
             return;
         }
 
+        // Cmd+Enter: optional deferred callback
+        if mods.platform && ks.key == "enter" {
+            if let Some(cb) = self.on_cmd_enter.clone() {
+                self.buffer.clear_selection();
+                window.defer(cx, move |window, cx| {
+                    cb(window, cx);
+                });
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
         // Do not swallow other Cmd shortcuts (e.g. Cmd+K, Cmd+T, Cmd+W, Cmd+Q)
         if mods.platform {
             return;
@@ -817,7 +871,35 @@ impl TextInput {
                 cx.notify();
             }
             "tab" => {
-                // Allow tab to pass through
+                if mods.shift {
+                    if let Some(cb) = self.on_shift_tab.clone() {
+                        window.defer(cx, move |window, cx| {
+                            cb(window, cx);
+                        });
+                        cx.stop_propagation();
+                    }
+                } else if let Some(cb) = self.on_tab.clone() {
+                    window.defer(cx, move |window, cx| {
+                        cb(window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            }
+            "up" => {
+                if let Some(cb) = self.on_arrow_up.clone() {
+                    window.defer(cx, move |window, cx| {
+                        cb(window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            }
+            "down" => {
+                if let Some(cb) = self.on_arrow_down.clone() {
+                    window.defer(cx, move |window, cx| {
+                        cb(window, cx);
+                    });
+                    cx.stop_propagation();
+                }
             }
             _ if !mods.control => {
                 let ch = ks
@@ -857,10 +939,11 @@ impl Render for TextInput {
         let palette = self.theme.palette();
         let focused = self.focus_handle.is_focused(window);
         let is_empty = self.buffer.is_empty();
+        let mask_password = self.mask_password();
 
         let display_text: SharedString = if is_empty {
             self.placeholder.clone()
-        } else if self.password {
+        } else if mask_password {
             BULLET_CHAR
                 .to_string()
                 .repeat(self.buffer.value().chars().count())
@@ -879,7 +962,7 @@ impl Render for TextInput {
             0
         } else {
             self.buffer
-                .display_index_for_value_index(self.buffer.cursor(), self.password)
+                .display_index_for_value_index(self.buffer.cursor(), mask_password)
         };
 
         let display_selection = if is_empty {
@@ -887,8 +970,8 @@ impl Render for TextInput {
         } else {
             self.buffer.selection_range().map(|(s, e)| {
                 (
-                    self.buffer.display_index_for_value_index(s, self.password),
-                    self.buffer.display_index_for_value_index(e, self.password),
+                    self.buffer.display_index_for_value_index(s, mask_password),
+                    self.buffer.display_index_for_value_index(e, mask_password),
                 )
             })
         };
@@ -1045,9 +1128,33 @@ impl Render for TextInput {
                         });
                     },
                 )
-                .w_full()
+                .flex_1()
+                .min_w_0()
                 .h_full(),
             )
+            .when(self.password, |el| {
+                let reveal = self.reveal_password;
+                el.child(
+                    div()
+                        .id(("text-input-pw-toggle", cx.entity_id().as_u64() as usize))
+                        .flex_shrink_0()
+                        .pl(px(6.0))
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(palette.text))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, window, cx| {
+                                this.reveal_password = !this.reveal_password;
+                                window.focus(&this.focus_handle, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child(if reveal { "Hide" } else { "Show" }),
+                )
+            })
     }
 }
 

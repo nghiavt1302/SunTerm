@@ -8,9 +8,9 @@ use gpui::{
     Styled, WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 use tc_core::{
-    AuthMethod, ForwardType, Group, HighlightRule, Host, KnownHost, LocalEditor, LoginScriptStep,
-    PortForwardRule, Protocol, SessionBackend, Snippet, SshKeyMeta, TerminalPrefs,
-    default_highlight_rules,
+    AuthMethod, ForwardType, Group, HighlightRule, Host, HostViewMode, KnownHost, LocalEditor,
+    LoginScriptStep, PortForwardRule, Protocol, SessionBackend, SessionState, Snippet, SshKeyMeta,
+    TerminalPrefs, default_highlight_rules,
 };
 use tc_protocols::{
     LocalPtyBackend, LocalPtyConfig, LoginScriptBackend, MoshBackend, MoshCliParams, SerialBackend,
@@ -26,9 +26,10 @@ use tracing::error;
 use uuid::Uuid;
 
 use crate::actions::{
-    CloseTab, LockVault, NewSftpTab, NewTab, SplitHorizontal, SplitVertical, ToggleBroadcast,
-    ToggleQuickConnect, ToggleSidebar, ToggleTheme,
+    CheckForUpdates, CloseTab, LockVault, NewSftpTab, NewTab, SplitHorizontal, SplitVertical,
+    ToggleBroadcast, ToggleQuickConnect, ToggleSidebar, ToggleTheme,
 };
+use crate::drawers::{ActiveDrawer, ConfirmDeleteTarget, ToastNotice};
 use crate::quick_connect::{PaletteItem, build_palette_items};
 use crate::sftp_view::SftpTabView;
 use crate::split_pane::{PaneId, SplitAxis, TerminalTab};
@@ -38,6 +39,7 @@ use crate::ssh_helper::{
 };
 use crate::text_input::TextInput;
 use crate::theme::{SharedTheme, ThemeMode, ThemePalette};
+use crate::updater::{self, ReleaseInfo, UpdateCheckResult, UpdateProgress};
 
 /// Primary navigation sections inside the collapsible sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +74,18 @@ impl SidebarSection {
             Self::Settings => "Settings",
         }
     }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Hosts => "⊞",
+            Self::Sftp => "⇄",
+            Self::Keychain => "⚷",
+            Self::PortFwd => "⇌",
+            Self::Snippets => "✦",
+            Self::KnownHosts => "◈",
+            Self::Settings => "⚙",
+        }
+    }
 }
 
 /// Inline connection test state for the Add Host form.
@@ -80,6 +94,17 @@ pub enum HostTestStatus {
     Testing,
     Success(String),
     Failed(String),
+}
+
+/// UI state for the in-app auto-updater.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Installing { release: ReleaseInfo, stage: String },
+    Error(String),
 }
 
 /// Content backing a top-level tab.
@@ -137,8 +162,26 @@ pub struct AppShell {
     pub(crate) selected_group_filter: Option<Uuid>,
     pub(crate) tunnel_ssh_conns: HashMap<Uuid, Arc<SshConnection>>,
 
-    // Notification / feedback banner
-    pub(crate) banner_message: Option<(String, bool)>, // (message, is_error)
+    // Floating toast notification
+    pub(crate) toast: Option<ToastNotice>,
+    pub(crate) toast_seq: u64,
+
+    // Slide-over Drawer & Confirm Delete Modal
+    pub(crate) active_drawer: ActiveDrawer,
+    pub(crate) confirm_delete: Option<ConfirmDeleteTarget>,
+
+    // Hosts view search, filter & layout mode
+    pub(crate) host_search_input: Entity<TextInput>,
+    pub(crate) host_search_query: String,
+    pub(crate) host_protocol_filter: Option<Protocol>,
+    pub(crate) host_view_mode: HostViewMode,
+
+    // Group form input
+    pub(crate) group_name_input: Entity<TextInput>,
+
+    // Terminal snippets drawer search
+    pub(crate) terminal_snippet_search_input: Entity<TextInput>,
+    pub(crate) terminal_snippet_query: String,
 
     // Vault Unlock / Create form
     pub(crate) vault_pw_input: Entity<TextInput>,
@@ -148,12 +191,12 @@ pub struct AppShell {
     pub(crate) vault_pw_autofocused: bool,
     pub(crate) vault_error: Option<String>,
 
-    // Add Host inline form
-    pub(crate) show_add_host: bool,
+    // Host Form drawer state
     pub(crate) host_protocol: Protocol,
     pub(crate) host_auth_method: AuthMethod,
     pub(crate) host_selected_key_id: Option<Uuid>,
     pub(crate) host_selected_jump_id: Option<Uuid>,
+    pub(crate) host_selected_group_id: Option<Uuid>,
     pub(crate) host_label_input: Entity<TextInput>,
     pub(crate) host_hostname_input: Entity<TextInput>,
     pub(crate) host_port_input: Entity<TextInput>,
@@ -169,14 +212,12 @@ pub struct AppShell {
     pub(crate) host_script_is_regex: bool,
     pub(crate) host_test_status: Option<HostTestStatus>,
 
-    // Import SSH Key inline form
-    pub(crate) show_import_key: bool,
+    // Import SSH Key drawer inputs
     pub(crate) key_name_input: Entity<TextInput>,
     pub(crate) key_pem_input: Entity<TextInput>,
     pub(crate) key_passphrase_input: Entity<TextInput>,
 
-    // Add Port Forward inline form
-    pub(crate) show_add_pf: bool,
+    // Port Forward drawer inputs
     pub(crate) pf_type: ForwardType,
     pub(crate) pf_host_id: Option<Uuid>,
     pub(crate) pf_label_input: Entity<TextInput>,
@@ -185,8 +226,7 @@ pub struct AppShell {
     pub(crate) pf_target_host_input: Entity<TextInput>,
     pub(crate) pf_target_port_input: Entity<TextInput>,
 
-    // Add Snippet inline form & variable runner
-    pub(crate) show_add_snippet: bool,
+    // Snippet drawer inputs & variable runner
     pub(crate) snippet_name_input: Entity<TextInput>,
     pub(crate) snippet_category_input: Entity<TextInput>,
     pub(crate) snippet_script_input: Entity<TextInput>,
@@ -205,11 +245,17 @@ pub struct AppShell {
     pub(crate) quick_connect_open: bool,
     pub(crate) quick_connect_input: Entity<TextInput>,
     pub(crate) quick_connect_query: String,
+    pub(crate) quick_connect_selected_idx: usize,
 
     // TOFU Host Key Verification modal
     pub(crate) pending_host_key: Option<HostKeyPromptRequest>,
     _tofu_task: gpui::Task<()>,
     _monitor_task: gpui::Task<()>,
+
+    // Software auto-updater state
+    pub(crate) update_status: UpdateUiState,
+    pub(crate) update_modal_open: bool,
+    _update_check_task: gpui::Task<()>,
 }
 
 impl AppShell {
@@ -285,8 +331,71 @@ impl AppShell {
             }
         });
 
-        let theme = SharedTheme::new(ThemeMode::Dark);
+        // Silent background update check 2.5s after launch if enabled.
+        let auto_check_updates = terminal_prefs.auto_check_updates;
+        let tokio_rt_for_update = tokio_rt.clone();
+        let update_check_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if !auto_check_updates {
+                return;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(2500))
+                .await;
+            let should_run = this
+                .update(cx, |shell, _| {
+                    shell.terminal_prefs.auto_check_updates
+                        && matches!(shell.update_status, UpdateUiState::Idle)
+                })
+                .unwrap_or(false);
+            if !should_run {
+                return;
+            }
+            let (tx, rx) = flume::bounded(1);
+            tokio_rt_for_update.spawn_blocking(move || {
+                let _ = tx.send(updater::check_latest_release_blocking());
+            });
+            if let Ok(Ok(UpdateCheckResult::UpdateAvailable(info))) = rx.recv_async().await {
+                let _ = this.update(cx, |shell, cx| {
+                    if matches!(shell.update_status, UpdateUiState::Idle)
+                        && shell.terminal_prefs.skipped_update_version.as_deref()
+                            != Some(info.version.as_str())
+                    {
+                        shell.update_status = UpdateUiState::Available(info);
+                        cx.notify();
+                    }
+                });
+            }
+        });
+
+        let theme = SharedTheme::with_accent(ThemeMode::Dark, terminal_prefs.accent_color);
+        let host_view_mode = terminal_prefs.host_view_mode;
         let weak_shell = cx.entity().downgrade();
+
+        // Helper closures for drawer keyboard shortcuts (Cmd+Enter to submit, Esc to close).
+        let make_cmd_enter = |weak: WeakEntity<Self>| {
+            move |_window: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |shell, cx| {
+                    shell.submit_active_drawer(cx);
+                });
+            }
+        };
+        let make_drawer_esc = |weak: WeakEntity<Self>| {
+            move |_window: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |shell, cx| {
+                    shell.close_drawer(cx);
+                });
+            }
+        };
+        let make_focus_field =
+            |weak: WeakEntity<Self>,
+             picker: fn(&AppShell) -> Entity<TextInput>| {
+                move |window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        let fh = picker(shell).read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                    });
+                }
+            };
 
         // Vault inputs
         let weak_for_pw = weak_shell.clone();
@@ -318,20 +427,125 @@ impl AppShell {
             )
         });
 
-        // Add Host inputs
-        let host_label_input =
-            cx.new(|cx| TextInput::new("Label (e.g. prod-api-1)", false, theme.clone(), cx));
-        let host_hostname_input =
-            cx.new(|cx| TextInput::new("Hostname / IP or /dev/cu.*", false, theme.clone(), cx));
-        let host_port_input = cx.new(|cx| {
-            TextInput::new("Port (default 22)", false, theme.clone(), cx).with_value("22")
+        // Hosts search input
+        let weak_host_search = weak_shell.clone();
+        let host_search_input = cx.new(|cx| {
+            TextInput::new("Search hosts by label, hostname, user, tags...", false, theme.clone(), cx)
+                .on_change(move |val, _window, cx| {
+                    let q = val.to_string();
+                    let _ = weak_host_search.update(cx, |shell, cx| {
+                        shell.host_search_query = q;
+                        cx.notify();
+                    });
+                })
         });
+
+        // Group form input
+        let weak_group_submit = weak_shell.clone();
+        let group_name_input = cx.new(|cx| {
+            TextInput::new("Group name (e.g. Production)", false, theme.clone(), cx)
+                .on_submit(move |_, _window, cx| {
+                    let _ = weak_group_submit.update(cx, |shell, cx| {
+                        shell.save_group_form(cx);
+                    });
+                })
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
+
+        // Terminal snippets search input
+        let weak_ts_search = weak_shell.clone();
+        let terminal_snippet_search_input = cx.new(|cx| {
+            TextInput::new("Search snippets...", false, theme.clone(), cx)
+                .on_change(move |val, _window, cx| {
+                    let q = val.to_string();
+                    let _ = weak_ts_search.update(cx, |shell, cx| {
+                        shell.terminal_snippet_query = q;
+                        cx.notify();
+                    });
+                })
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
+
+        // Host Form inputs with Tab / Shift+Tab focus chain & Cmd+Enter submit
+        let host_label_input = cx.new(|cx| {
+            TextInput::new("Label (e.g. prod-api-1)", false, theme.clone(), cx)
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_hostname_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
+        let weak_host_next_from_hostname = weak_shell.clone();
+        let host_hostname_input = cx.new(|cx| {
+            TextInput::new("Hostname / IP or /dev/cu.*", false, theme.clone(), cx)
+                .on_tab(move |window, cx| {
+                    let _ = weak_host_next_from_hostname.update(cx, |shell, cx| {
+                        let next = if shell.host_protocol == Protocol::Serial {
+                            shell.host_baud_input.clone()
+                        } else {
+                            shell.host_port_input.clone()
+                        };
+                        let fh = next.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                    });
+                })
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_label_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
+        let host_port_input = cx.new(|cx| {
+            TextInput::new("Port (default 22)", false, theme.clone(), cx)
+                .with_value("22")
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_username_input.clone()
+                }))
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_hostname_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
+        let weak_host_next_from_user = weak_shell.clone();
         let host_username_input = cx.new(|cx| {
             TextInput::new("Username", false, theme.clone(), cx)
                 .with_value(crate::ssh_helper::default_username())
+                .on_tab(move |window, cx| {
+                    let _ = weak_host_next_from_user.update(cx, |shell, cx| {
+                        let next = if shell.host_protocol == Protocol::Ssh {
+                            match shell.host_auth_method {
+                                AuthMethod::Password => Some(shell.host_password_input.clone()),
+                                AuthMethod::Key => Some(shell.host_key_path_input.clone()),
+                                _ => Some(shell.host_tags_input.clone()),
+                            }
+                        } else {
+                            Some(shell.host_tags_input.clone())
+                        };
+                        if let Some(inp) = next {
+                            let fh = inp.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                        }
+                    });
+                })
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_port_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
         });
-        let host_password_input =
-            cx.new(|cx| TextInput::new("Password (optional)", true, theme.clone(), cx));
+        let host_password_input = cx.new(|cx| {
+            TextInput::new("Password (optional)", true, theme.clone(), cx)
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_tags_input.clone()
+                }))
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_username_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
         let host_key_path_input = cx.new(|cx| {
             TextInput::new(
                 "Key file path (e.g. ~/.ssh/id_ed25519)",
@@ -339,48 +553,184 @@ impl AppShell {
                 theme.clone(),
                 cx,
             )
+            .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                s.host_key_passphrase_input.clone()
+            }))
+            .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                s.host_username_input.clone()
+            }))
+            .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+            .on_escape(make_drawer_esc(weak_shell.clone()))
         });
-        let host_key_passphrase_input =
-            cx.new(|cx| TextInput::new("Key passphrase (optional)", true, theme.clone(), cx));
-        let host_tags_input =
-            cx.new(|cx| TextInput::new("Tags (comma separated)", false, theme.clone(), cx));
+        let host_key_passphrase_input = cx.new(|cx| {
+            TextInput::new("Key passphrase (optional)", true, theme.clone(), cx)
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_tags_input.clone()
+                }))
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_key_path_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
+        let weak_host_prev_from_tags = weak_shell.clone();
+        let host_tags_input = cx.new(|cx| {
+            TextInput::new("Tags (comma separated)", false, theme.clone(), cx)
+                .on_shift_tab(move |window, cx| {
+                    let _ = weak_host_prev_from_tags.update(cx, |shell, cx| {
+                        let prev = if shell.host_protocol == Protocol::Serial {
+                            shell.host_baud_input.clone()
+                        } else if shell.host_protocol == Protocol::Ssh {
+                            match shell.host_auth_method {
+                                AuthMethod::Password => shell.host_password_input.clone(),
+                                AuthMethod::Key => shell.host_key_passphrase_input.clone(),
+                                _ => shell.host_username_input.clone(),
+                            }
+                        } else {
+                            shell.host_username_input.clone()
+                        };
+                        let fh = prev.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                    });
+                })
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
         let host_baud_input = cx.new(|cx| {
             TextInput::new("Baud rate (e.g. 115200)", false, theme.clone(), cx)
                 .with_value("115200")
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_tags_input.clone()
+                }))
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_hostname_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
         });
-        let host_script_expect_input =
-            cx.new(|cx| TextInput::new("Expect prompt...", false, theme.clone(), cx));
-        let host_script_send_input =
-            cx.new(|cx| TextInput::new("Send command...", false, theme.clone(), cx));
+        let host_script_expect_input = cx.new(|cx| {
+            TextInput::new("Expect prompt...", false, theme.clone(), cx)
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_script_send_input.clone()
+                }))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
+        let host_script_send_input = cx.new(|cx| {
+            TextInput::new("Send command...", false, theme.clone(), cx)
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.host_script_expect_input.clone()
+                }))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
 
-        // Import SSH Key inputs
-        let key_name_input =
-            cx.new(|cx| TextInput::new("Key Name (e.g. deploy-key)", false, theme.clone(), cx));
+        // Import SSH Key inputs with Tab / Shift+Tab & Cmd+Enter
+        let key_name_input = cx.new(|cx| {
+            TextInput::new("Key Name (e.g. deploy-key)", false, theme.clone(), cx)
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.key_pem_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
         let key_pem_input = cx.new(|cx| {
             TextInput::new("Paste OpenSSH / PEM private key", false, theme.clone(), cx)
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.key_passphrase_input.clone()
+                }))
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.key_name_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
         });
-        let key_passphrase_input =
-            cx.new(|cx| TextInput::new("Passphrase (optional)", true, theme.clone(), cx));
+        let key_passphrase_input = cx.new(|cx| {
+            TextInput::new("Passphrase (optional)", true, theme.clone(), cx)
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.key_pem_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
 
-        // Port Forward inputs
-        let pf_label_input =
-            cx.new(|cx| TextInput::new("Tunnel Label (e.g. pg-tunnel)", false, theme.clone(), cx));
+        // Port Forward inputs with Tab / Shift+Tab & Cmd+Enter
+        let pf_label_input = cx.new(|cx| {
+            TextInput::new("Tunnel Label (e.g. pg-tunnel)", false, theme.clone(), cx)
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.pf_bind_addr_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
         let pf_bind_addr_input = cx.new(|cx| {
-            TextInput::new("Bind Address", false, theme.clone(), cx).with_value("127.0.0.1")
+            TextInput::new("Bind Address", false, theme.clone(), cx)
+                .with_value("127.0.0.1")
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.pf_bind_port_input.clone()
+                }))
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.pf_label_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
         });
-        let pf_bind_port_input =
-            cx.new(|cx| TextInput::new("Bind Port (e.g. 5432)", false, theme.clone(), cx));
+        let weak_pf_next_from_bind = weak_shell.clone();
+        let pf_bind_port_input = cx.new(|cx| {
+            TextInput::new("Bind Port (e.g. 5432)", false, theme.clone(), cx)
+                .on_tab(move |window, cx| {
+                    let _ = weak_pf_next_from_bind.update(cx, |shell, cx| {
+                        if shell.pf_type != ForwardType::Dynamic {
+                            let fh = shell.pf_target_host_input.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                        }
+                    });
+                })
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.pf_bind_addr_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
         let pf_target_host_input = cx.new(|cx| {
-            TextInput::new("Target Host", false, theme.clone(), cx).with_value("127.0.0.1")
+            TextInput::new("Target Host", false, theme.clone(), cx)
+                .with_value("127.0.0.1")
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.pf_target_port_input.clone()
+                }))
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.pf_bind_port_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
         });
-        let pf_target_port_input =
-            cx.new(|cx| TextInput::new("Target Port (e.g. 5432)", false, theme.clone(), cx));
+        let pf_target_port_input = cx.new(|cx| {
+            TextInput::new("Target Port (e.g. 5432)", false, theme.clone(), cx)
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.pf_target_host_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
 
-        // Snippet inputs
-        let snippet_name_input =
-            cx.new(|cx| TextInput::new("Snippet Name", false, theme.clone(), cx));
-        let snippet_category_input =
-            cx.new(|cx| TextInput::new("Category (e.g. ops)", false, theme.clone(), cx));
+        // Snippet inputs with Tab / Shift+Tab & Cmd+Enter
+        let snippet_name_input = cx.new(|cx| {
+            TextInput::new("Snippet Name", false, theme.clone(), cx)
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.snippet_category_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
+        let snippet_category_input = cx.new(|cx| {
+            TextInput::new("Category (e.g. ops)", false, theme.clone(), cx)
+                .on_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.snippet_script_input.clone()
+                }))
+                .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                    s.snippet_name_input.clone()
+                }))
+                .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+                .on_escape(make_drawer_esc(weak_shell.clone()))
+        });
         let snippet_script_input = cx.new(|cx| {
             TextInput::new(
                 "Command / Script (supports {{var}})",
@@ -388,6 +738,11 @@ impl AppShell {
                 theme.clone(),
                 cx,
             )
+            .on_shift_tab(make_focus_field(weak_shell.clone(), |s| {
+                s.snippet_category_input.clone()
+            }))
+            .on_cmd_enter(make_cmd_enter(weak_shell.clone()))
+            .on_escape(make_drawer_esc(weak_shell.clone()))
         });
 
         // Backup inputs
@@ -408,10 +763,12 @@ impl AppShell {
             TextInput::new(r"Regex pattern (e.g. \b5\d\d\b)", false, theme.clone(), cx)
         });
 
-        // Quick Connect (Cmd+K) input
+        // Quick Connect (Cmd+K) input with ArrowUp / ArrowDown / Enter / Esc
         let weak_qc_change = weak_shell.clone();
         let weak_qc_submit = weak_shell.clone();
-        let weak_qc_esc = weak_shell;
+        let weak_qc_esc = weak_shell.clone();
+        let weak_qc_up = weak_shell.clone();
+        let weak_qc_down = weak_shell;
         let quick_connect_input = cx.new(|cx| {
             TextInput::new(
                 "Search hosts, snippets, actions, or type user@host:port...",
@@ -423,12 +780,48 @@ impl AppShell {
                 let q = val.to_string();
                 let _ = weak_qc_change.update(cx, |shell, cx| {
                     shell.quick_connect_query = q;
+                    shell.quick_connect_selected_idx = 0;
                     cx.notify();
+                });
+            })
+            .on_arrow_up(move |_window, cx| {
+                let _ = weak_qc_up.update(cx, |shell, cx| {
+                    let count = build_palette_items(
+                        &shell.quick_connect_query,
+                        &shell.hosts,
+                        &shell.snippets,
+                    )
+                    .len()
+                    .min(12);
+                    if count > 0 {
+                        if shell.quick_connect_selected_idx == 0 {
+                            shell.quick_connect_selected_idx = count - 1;
+                        } else {
+                            shell.quick_connect_selected_idx -= 1;
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .on_arrow_down(move |_window, cx| {
+                let _ = weak_qc_down.update(cx, |shell, cx| {
+                    let count = build_palette_items(
+                        &shell.quick_connect_query,
+                        &shell.hosts,
+                        &shell.snippets,
+                    )
+                    .len()
+                    .min(12);
+                    if count > 0 {
+                        shell.quick_connect_selected_idx =
+                            (shell.quick_connect_selected_idx + 1) % count;
+                        cx.notify();
+                    }
                 });
             })
             .on_submit(move |_, window, cx| {
                 let _ = weak_qc_submit.update(cx, |shell, cx| {
-                    shell.execute_top_palette_item(window, cx);
+                    shell.execute_selected_palette_item(window, cx);
                 });
             })
             .on_escape(move |_window, cx| {
@@ -476,18 +869,28 @@ impl AppShell {
             serial_ports,
             selected_group_filter: None,
             tunnel_ssh_conns: HashMap::new(),
-            banner_message: None,
+            toast: None,
+            toast_seq: 0,
+            active_drawer: ActiveDrawer::None,
+            confirm_delete: None,
+            host_search_input,
+            host_search_query: String::new(),
+            host_protocol_filter: None,
+            host_view_mode,
+            group_name_input,
+            terminal_snippet_search_input,
+            terminal_snippet_query: String::new(),
             vault_pw_input,
             vault_pw_confirm_input,
             vault_enable_keychain: false,
             vault_unlocking: false,
             vault_pw_autofocused: false,
             vault_error: None,
-            show_add_host: false,
             host_protocol: Protocol::Ssh,
             host_auth_method: AuthMethod::Agent,
             host_selected_key_id: None,
             host_selected_jump_id: None,
+            host_selected_group_id: None,
             host_label_input,
             host_hostname_input,
             host_port_input,
@@ -502,11 +905,9 @@ impl AppShell {
             host_script_send_input,
             host_script_is_regex: false,
             host_test_status: None,
-            show_import_key: false,
             key_name_input,
             key_pem_input,
             key_passphrase_input,
-            show_add_pf: false,
             pf_type: ForwardType::Local,
             pf_host_id: None,
             pf_label_input,
@@ -514,7 +915,6 @@ impl AppShell {
             pf_bind_port_input,
             pf_target_host_input,
             pf_target_port_input,
-            show_add_snippet: false,
             snippet_name_input,
             snippet_category_input,
             snippet_script_input,
@@ -529,14 +929,209 @@ impl AppShell {
             quick_connect_open: false,
             quick_connect_input,
             quick_connect_query: String::new(),
+            quick_connect_selected_idx: 0,
             pending_host_key: None,
             _tofu_task: tofu_task,
             _monitor_task: monitor_task,
+            update_status: UpdateUiState::Idle,
+            update_modal_open: false,
+            _update_check_task: update_check_task,
         }
     }
 
-    pub(crate) fn set_banner(&mut self, msg: impl Into<String>, is_error: bool) {
-        self.banner_message = Some((msg.into(), is_error));
+    pub(crate) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_status,
+            UpdateUiState::Checking | UpdateUiState::Installing { .. }
+        ) {
+            return;
+        }
+        self.update_status = UpdateUiState::Checking;
+        cx.notify();
+
+        let (tx, rx) = flume::bounded(1);
+        self.tokio_rt.spawn_blocking(move || {
+            let _ = tx.send(updater::check_latest_release_blocking());
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let res = rx.recv_async().await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(Ok(UpdateCheckResult::UpdateAvailable(info))) => {
+                        if !manual
+                            && shell.terminal_prefs.skipped_update_version.as_deref()
+                                == Some(info.version.as_str())
+                        {
+                            shell.update_status = UpdateUiState::Idle;
+                        } else {
+                            shell.update_status = UpdateUiState::Available(info);
+                            if manual {
+                                shell.update_modal_open = true;
+                            }
+                        }
+                    }
+                    Ok(Ok(UpdateCheckResult::UpToDate { current })) => {
+                        shell.update_status = UpdateUiState::UpToDate;
+                        if manual {
+                            shell.show_toast(
+                                format!("SunTerm v{current} is up to date."),
+                                false,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if manual {
+                            shell.update_status = UpdateUiState::Error(err.clone());
+                            shell.show_toast(format!("Update check failed: {err}"), true, cx);
+                        } else {
+                            shell.update_status = UpdateUiState::Idle;
+                        }
+                    }
+                    Err(_) => {
+                        shell.update_status = UpdateUiState::Idle;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_install_update(&mut self, release: ReleaseInfo, cx: &mut Context<Self>) {
+        if matches!(self.update_status, UpdateUiState::Installing { .. }) {
+            return;
+        }
+
+        let writable_app = updater::detect_running_app_bundle().filter(|app_path| {
+            app_path
+                .parent()
+                .is_some_and(updater::is_dir_writable)
+        });
+
+        let Some(target_app) = writable_app else {
+            self.open_release_url(&release.html_url);
+            self.show_toast(
+                "Auto-install requires a writable SunTerm.app bundle. Opened release page in browser.",
+                false,
+                cx,
+            );
+            return;
+        };
+
+        self.update_status = UpdateUiState::Installing {
+            release: release.clone(),
+            stage: "Preparing download...".to_string(),
+        };
+        cx.notify();
+
+        let (progress_tx, progress_rx) = flume::unbounded::<UpdateProgress>();
+        let (done_tx, done_rx) = flume::bounded::<Result<std::path::PathBuf, String>>(1);
+
+        let release_for_dl = release.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let res = updater::download_and_stage_update_blocking(&release_for_dl, |stage| {
+                let _ = progress_tx.send(stage);
+            });
+            let _ = done_tx.send(res);
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            while let Ok(progress) = progress_rx.recv_async().await {
+                let stage_label = match progress {
+                    UpdateProgress::Downloading => "Downloading SunTerm-arm64.zip...",
+                    UpdateProgress::Verifying => "Verifying SHA-256 checksum...",
+                    UpdateProgress::Extracting => "Extracting & verifying code signature...",
+                    UpdateProgress::ReadyToRestart => "Restarting SunTerm...",
+                };
+                let ok = this.update(cx, |shell, cx| {
+                    if let UpdateUiState::Installing { stage, .. } = &mut shell.update_status {
+                        *stage = stage_label.to_string();
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    return;
+                }
+            }
+
+            let res = done_rx.recv_async().await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(Ok(staged_app)) => {
+                        match updater::spawn_swap_and_relaunch(&staged_app, &target_app) {
+                            Ok(()) => {
+                                cx.quit();
+                            }
+                            Err(err) => {
+                                shell.update_status = UpdateUiState::Error(err.clone());
+                                shell.show_toast(format!("Update failed: {err}"), true, cx);
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        shell.update_status = UpdateUiState::Error(err.clone());
+                        shell.show_toast(format!("Update failed: {err}"), true, cx);
+                    }
+                    Err(_) => {
+                        let err = "Update task was cancelled.".to_string();
+                        shell.update_status = UpdateUiState::Error(err.clone());
+                        shell.show_toast(format!("Update failed: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn skip_update_version(&mut self, version: String, cx: &mut Context<Self>) {
+        let mut prefs = self.terminal_prefs.clone();
+        prefs.skipped_update_version = Some(version.clone());
+        self.terminal_prefs = prefs.clone();
+        if let Err(err) = self.vault.save_terminal_prefs(&prefs) {
+            self.show_toast(format!("Failed to save update preference: {err}"), true, cx);
+            return;
+        }
+        self.update_modal_open = false;
+        self.update_status = UpdateUiState::Idle;
+        self.show_toast(format!("Skipped SunTerm v{version}."), false, cx);
+    }
+
+    pub(crate) fn open_release_url(&self, url: &str) {
+        if !url.is_empty() {
+            let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+        }
+    }
+
+    pub(crate) fn show_toast(
+        &mut self,
+        msg: impl Into<String>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let id = self.toast_seq;
+        self.toast = Some(ToastNotice {
+            id,
+            message: msg.into(),
+            is_error,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3500))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.toast.as_ref().map(|t| t.id) == Some(id) {
+                    shell.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn reload_vault_data(&mut self) {
@@ -592,7 +1187,7 @@ impl AppShell {
         self.terminal_prefs = prefs.clone();
         *self.local_editor.lock().unwrap_or_else(|e| e.into_inner()) = prefs.local_editor.clone();
         if let Err(err) = self.vault.save_terminal_prefs(&prefs) {
-            self.set_banner(format!("Failed to save terminal preferences: {err}"), true);
+            self.show_toast(format!("Failed to save terminal preferences: {err}"), true, cx);
         }
         for tab in &self.tabs {
             if let TabContent::Terminal(term_tab) = &tab.content {
@@ -609,7 +1204,7 @@ impl AppShell {
     ) {
         self.highlight_rules = rules.clone();
         if let Err(err) = self.vault.save_highlight_rules(&rules) {
-            self.set_banner(format!("Failed to save highlight rules: {err}"), true);
+            self.show_toast(format!("Failed to save highlight rules: {err}"), true, cx);
         }
         for tab in &self.tabs {
             if let TabContent::Terminal(term_tab) = &tab.content {
@@ -634,8 +1229,7 @@ impl AppShell {
         self.vault_pw_autofocused = false;
         self.reload_vault_data();
         self.active_tab_id = 0;
-        self.set_banner("Vault locked (DEK zeroized from memory).", false);
-        cx.notify();
+        self.show_toast("Vault locked (DEK zeroized from memory).", false, cx);
     }
 
     // -------------------------------------------------------------------------
@@ -649,8 +1243,7 @@ impl AppShell {
                 self.open_terminal_tab("Local zsh", backend, Some(window), cx);
             }
             Err(err) => {
-                self.set_banner(format!("Failed to spawn Local PTY: {err}"), true);
-                cx.notify();
+                self.show_toast(format!("Failed to spawn Local PTY: {err}"), true, cx);
             }
         }
     }
@@ -777,8 +1370,7 @@ impl AppShell {
                     self.open_terminal_tab(label, Arc::new(backend), None, cx);
                 }
                 Err(err) => {
-                    self.set_banner(format!("Local PTY error: {err}"), true);
-                    cx.notify();
+                    self.show_toast(format!("Local PTY error: {err}"), true, cx);
                 }
             },
             Protocol::Ssh => {
@@ -789,13 +1381,11 @@ impl AppShell {
                 ) {
                     Ok(c) => c,
                     Err(err) => {
-                        self.set_banner(err, true);
-                        cx.notify();
+                        self.show_toast(err, true, cx);
                         return;
                     }
                 };
-                self.set_banner(format!("Connecting SSH to {label}..."), false);
-                cx.notify();
+                self.show_toast(format!("Connecting SSH to {label}..."), false, cx);
 
                 let vault = self.vault.clone();
                 let ssh_pool = self.ssh_pool.clone();
@@ -826,7 +1416,7 @@ impl AppShell {
                     if let Ok(result) = rx.recv_async().await {
                         let _ = this.update(cx, |shell, cx| match result {
                             Ok((conn, backend)) => {
-                                shell.banner_message = None;
+                                shell.toast = None;
                                 let backend = if !login_scripts.is_empty() {
                                     LoginScriptBackend::wrap(
                                         backend,
@@ -839,8 +1429,7 @@ impl AppShell {
                                 shell.open_ssh_terminal_tab(label, host_clone, conn, backend, cx);
                             }
                             Err(err) => {
-                                shell.set_banner(err, true);
-                                cx.notify();
+                                shell.show_toast(err, true, cx);
                             }
                         });
                     }
@@ -873,8 +1462,7 @@ impl AppShell {
                         self.open_terminal_tab(label, backend, None, cx);
                     }
                     Err(err) => {
-                        self.set_banner(format!("Mosh failed: {err}"), true);
-                        cx.notify();
+                        self.show_toast(format!("Mosh failed: {err}"), true, cx);
                     }
                 }
             }
@@ -884,8 +1472,7 @@ impl AppShell {
                 if let Some(baud) = host.extra_config.serial_baud_rate {
                     cfg.baud_rate = baud;
                 }
-                self.set_banner(format!("Opening Serial port {label}..."), false);
-                cx.notify();
+                self.show_toast(format!("Opening Serial port {label}..."), false, cx);
 
                 let vault = self.vault.clone();
                 let (tx, rx) = flume::bounded(1);
@@ -904,7 +1491,7 @@ impl AppShell {
                     if let Ok(result) = rx.recv_async().await {
                         let _ = this.update(cx, |shell, cx| match result {
                             Ok(backend) => {
-                                shell.banner_message = None;
+                                shell.toast = None;
                                 let backend = if !login_scripts.is_empty() {
                                     LoginScriptBackend::wrap(
                                         backend,
@@ -917,8 +1504,7 @@ impl AppShell {
                                 shell.open_terminal_tab(label, backend, None, cx);
                             }
                             Err(err) => {
-                                shell.set_banner(err, true);
-                                cx.notify();
+                                shell.show_toast(err, true, cx);
                             }
                         });
                     }
@@ -929,8 +1515,7 @@ impl AppShell {
                 let hostname = host.hostname.clone().unwrap_or_default();
                 let port = host.port.unwrap_or(23);
                 let cfg = TelnetConfig::new(hostname, port);
-                self.set_banner(format!("Connecting Telnet to {label}..."), false);
-                cx.notify();
+                self.show_toast(format!("Connecting Telnet to {label}..."), false, cx);
 
                 let vault = self.vault.clone();
                 let (tx, rx) = flume::bounded(1);
@@ -949,7 +1534,7 @@ impl AppShell {
                     if let Ok(result) = rx.recv_async().await {
                         let _ = this.update(cx, |shell, cx| match result {
                             Ok(backend) => {
-                                shell.banner_message = None;
+                                shell.toast = None;
                                 let backend = if !login_scripts.is_empty() {
                                     LoginScriptBackend::wrap(
                                         backend,
@@ -962,8 +1547,7 @@ impl AppShell {
                                 shell.open_terminal_tab(label, backend, None, cx);
                             }
                             Err(err) => {
-                                shell.set_banner(err, true);
-                                cx.notify();
+                                shell.show_toast(err, true, cx);
                             }
                         });
                     }
@@ -983,8 +1567,11 @@ impl AppShell {
         )
         .with_host_key_verifier(self.host_key_verifier.clone());
 
-        self.set_banner(format!("Quick SSH connecting to {label} (via SSH Agent)..."), false);
-        cx.notify();
+        self.show_toast(
+            format!("Quick SSH connecting to {label} (via SSH Agent)..."),
+            false,
+            cx,
+        );
 
         let (tx, rx) = flume::bounded(1);
         self.tokio_rt.spawn(async move {
@@ -1006,12 +1593,11 @@ impl AppShell {
             if let Ok(result) = rx.recv_async().await {
                 let _ = this.update(cx, |shell, cx| match result {
                     Ok(backend) => {
-                        shell.banner_message = None;
+                        shell.toast = None;
                         shell.open_terminal_tab(label, backend, None, cx);
                     }
                     Err(err) => {
-                        shell.set_banner(err, true);
-                        cx.notify();
+                        shell.show_toast(err, true, cx);
                     }
                 });
             }
@@ -1097,8 +1683,7 @@ impl AppShell {
             ) {
                 Ok(c) => c,
                 Err(err) => {
-                    self.set_banner(err, true);
-                    cx.notify();
+                    self.show_toast(err, true, cx);
                     return;
                 }
             };
@@ -1159,8 +1744,7 @@ impl AppShell {
                             cx.notify();
                         }
                         Err(err) => {
-                            shell.set_banner(err, true);
-                            cx.notify();
+                            shell.show_toast(err, true, cx);
                         }
                     });
                 }
@@ -1172,8 +1756,7 @@ impl AppShell {
         let backend = match LocalPtyBackend::spawn(LocalPtyConfig::default()) {
             Ok(b) => Arc::new(b) as Arc<dyn SessionBackend>,
             Err(err) => {
-                self.set_banner(format!("Failed to split pane: {err}"), true);
-                cx.notify();
+                self.show_toast(format!("Failed to split pane: {err}"), true, cx);
                 return;
             }
         };
@@ -1236,14 +1819,12 @@ impl AppShell {
         ) {
             Ok(c) => c,
             Err(err) => {
-                self.set_banner(err, true);
-                cx.notify();
+                self.show_toast(err, true, cx);
                 return;
             }
         };
 
-        self.set_banner(format!("Reconnecting SSH to {label}..."), false);
-        cx.notify();
+        self.show_toast(format!("Reconnecting SSH to {label}..."), false, cx);
 
         let vault = self.vault.clone();
         let ssh_pool = self.ssh_pool.clone();
@@ -1273,7 +1854,7 @@ impl AppShell {
             if let Ok(result) = rx.recv_async().await {
                 let _ = this.update(cx, |shell, cx| match result {
                     Ok((conn, backend)) => {
-                        shell.banner_message = None;
+                        shell.toast = None;
                         let backend = if !login_scripts.is_empty() {
                             LoginScriptBackend::wrap(
                                 backend,
@@ -1332,8 +1913,7 @@ impl AppShell {
                         cx.notify();
                     }
                     Err(err) => {
-                        shell.set_banner(err, true);
-                        cx.notify();
+                        shell.show_toast(err, true, cx);
                     }
                 });
             }
@@ -1393,11 +1973,11 @@ impl AppShell {
             .or(self.last_terminal_tab_id);
 
         let Some(tab_id) = target_tab_id else {
-            self.set_banner(
+            self.show_toast(
                 "No open terminal tab. Open a terminal (Cmd+T) to run snippets.",
                 true,
+                cx,
             );
-            cx.notify();
             return;
         };
 
@@ -1423,6 +2003,7 @@ impl AppShell {
         self.quick_connect_open = !self.quick_connect_open;
         if self.quick_connect_open {
             self.quick_connect_query.clear();
+            self.quick_connect_selected_idx = 0;
             self.quick_connect_input.update(cx, |inp, cx| inp.clear(cx));
             let fh = self.quick_connect_input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
@@ -1457,10 +2038,19 @@ impl AppShell {
         cx.notify();
     }
 
-    pub(crate) fn execute_top_palette_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn execute_selected_palette_item(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let items = build_palette_items(&self.quick_connect_query, &self.hosts, &self.snippets);
-        if let Some(first) = items.into_iter().next() {
-            self.execute_palette_item(first, window, cx);
+        let visible_len = items.len().min(12);
+        if visible_len == 0 {
+            return;
+        }
+        let idx = self.quick_connect_selected_idx.min(visible_len - 1);
+        if let Some(item) = items.into_iter().nth(idx) {
+            self.execute_palette_item(item, window, cx);
         }
     }
 
@@ -1533,10 +2123,27 @@ impl AppShell {
                         let tab_id = tab.id;
                         let is_active = self.active_tab_id == tab_id;
                         let closable = tab.closable;
-                        let is_broadcast = matches!(
-                            &tab.content,
-                            TabContent::Terminal(t) if t.broadcast_input
-                        );
+                        let (is_terminal, is_alive, is_broadcast, ssh_host_dup) = match &tab.content
+                        {
+                            TabContent::Terminal(t) => {
+                                let alive = t
+                                    .active_view()
+                                    .map(|v| {
+                                        !matches!(
+                                            v.read(cx).state(),
+                                            SessionState::Disconnected | SessionState::Failed(_)
+                                        )
+                                    })
+                                    .unwrap_or(false);
+                                (
+                                    true,
+                                    alive,
+                                    t.broadcast_input,
+                                    if is_active { t.ssh_host.clone() } else { None },
+                                )
+                            }
+                            _ => (false, false, false, None),
+                        };
 
                         div()
                             .id(("tab", tab_id))
@@ -1571,7 +2178,48 @@ impl AppShell {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_tab(tab_id, window, cx);
                             }))
+                            .when(closable, |el| {
+                                el.on_mouse_down(
+                                    MouseButton::Middle,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_tab(tab_id, cx);
+                                    }),
+                                )
+                            })
+                            .when(is_terminal, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(if is_alive {
+                                            palette.success
+                                        } else {
+                                            palette.danger
+                                        }),
+                                )
+                            })
                             .child(tab.title.clone())
+                            .when_some(ssh_host_dup, |el, host| {
+                                el.child(
+                                    div()
+                                        .id(("dup-ssh-tab", tab_id))
+                                        .px(px(3.0))
+                                        .rounded(px(3.0))
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .hover(|style| {
+                                            style.bg(palette.border).text_color(palette.text)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.connect_host(host.clone(), cx);
+                                        }))
+                                        .child("⧉"),
+                                )
+                            })
                             .when(closable, |el| {
                                 el.child(
                                     div()
@@ -1607,6 +2255,39 @@ impl AppShell {
                             .child("+"),
                     ),
             )
+            .when_some(
+                match &self.update_status {
+                    UpdateUiState::Available(info) => Some((info.version.clone(), false)),
+                    UpdateUiState::Installing { release, .. } => Some((release.version.clone(), true)),
+                    _ => None,
+                },
+                |el, (version, installing)| {
+                    el.child(
+                        div()
+                            .id("titlebar-update-pill")
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(palette.accent)
+                            .bg(palette.accent_soft)
+                            .text_xs()
+                            .text_color(palette.accent)
+                            .hover(|s| s.bg(palette.accent).text_color(palette.accent_fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_modal_open = true;
+                                cx.notify();
+                            }))
+                            .child(if installing {
+                                format!("⬆ Updating v{version}...")
+                            } else {
+                                format!("⬆ v{version}")
+                            }),
+                    )
+                },
+            )
             .child(
                 div()
                     .id("quick-connect-btn")
@@ -1629,9 +2310,15 @@ impl AppShell {
 
     fn render_sidebar(&self, palette: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
         let is_locked = self.vault_status == VaultStatus::Locked;
+        let active_tunnels = self
+            .forward_manager
+            .list()
+            .into_iter()
+            .filter(|t| t.status == TunnelStatus::Active)
+            .count();
         let mut primary_items = Vec::with_capacity(SidebarSection::PRIMARY.len());
         for section in SidebarSection::PRIMARY {
-            primary_items.push(self.render_sidebar_item(section, palette, cx));
+            primary_items.push(self.render_sidebar_item(section, active_tunnels, palette, cx));
         }
 
         div()
@@ -1653,7 +2340,7 @@ impl AppShell {
                     .children(primary_items),
             )
             .child(div().h(px(1.0)).w_full().bg(palette.border).my(px(4.0)))
-            .child(self.render_sidebar_item(SidebarSection::Settings, palette, cx))
+            .child(self.render_sidebar_item(SidebarSection::Settings, active_tunnels, palette, cx))
             .child(
                 div()
                     .id("sidebar-theme-toggle")
@@ -1669,7 +2356,15 @@ impl AppShell {
                     .hover(|style| style.bg(palette.hover).text_color(palette.text))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
-                    .child("Theme")
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().w(px(14.0)).text_xs().child("◐"))
+                            .child("Theme"),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -1703,27 +2398,54 @@ impl AppShell {
                             cx.notify();
                         }
                     }))
-                    .child(if is_locked {
-                        "Vault Locked"
-                    } else {
-                        "Lock Vault"
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().w(px(14.0)).text_xs().child("⊘"))
+                            .child(if is_locked {
+                                "Vault Locked"
+                            } else {
+                                "Lock Vault"
+                            }),
+                    ),
             )
     }
 
     fn render_sidebar_item(
         &self,
         section: SidebarSection,
+        active_tunnels: usize,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let is_active = self.active_tab_id == 0 && self.active_section == section;
+        let badge: Option<(String, gpui::Hsla, gpui::Hsla)> = match section {
+            SidebarSection::Hosts
+                if self.vault_status == VaultStatus::Unlocked && !self.hosts.is_empty() =>
+            {
+                Some((
+                    self.hosts.len().to_string(),
+                    palette.bg,
+                    palette.text_muted,
+                ))
+            }
+            SidebarSection::PortFwd if active_tunnels > 0 => Some((
+                active_tunnels.to_string(),
+                palette.success_soft,
+                palette.success,
+            )),
+            _ => None,
+        };
 
         div()
             .id(("sidebar", section as usize))
             .flex()
             .flex_row()
             .items_center()
+            .justify_between()
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(6.0))
@@ -1743,7 +2465,27 @@ impl AppShell {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.select_section(section, cx);
             }))
-            .child(section.label())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(14.0)).text_xs().child(section.icon()))
+                    .child(section.label()),
+            )
+            .when_some(badge, |el, (count, bg, fg)| {
+                el.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(8.0))
+                        .bg(bg)
+                        .text_xs()
+                        .text_color(fg)
+                        .child(count),
+                )
+            })
     }
 
     fn render_content(&self, palette: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1766,44 +2508,7 @@ impl AppShell {
                 if self.vault_status == VaultStatus::Locked {
                     container.child(self.render_vault_lock_screen(palette, cx))
                 } else {
-                    container
-                        .when_some(self.banner_message.clone(), |el, (msg, is_err)| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(16.0))
-                                    .py(px(7.0))
-                                    .bg(if is_err {
-                                        palette.danger_soft
-                                    } else {
-                                        palette.accent_soft
-                                    })
-                                    .border_b_1()
-                                    .border_color(palette.border)
-                                    .text_xs()
-                                    .text_color(if is_err {
-                                        palette.danger
-                                    } else {
-                                        palette.accent
-                                    })
-                                    .child(msg)
-                                    .child(
-                                        div()
-                                            .id("dismiss-banner")
-                                            .px(px(6.0))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.banner_message = None;
-                                                cx.notify();
-                                            }))
-                                            .child("×"),
-                                    ),
-                            )
-                        })
-                        .child(self.render_vault_section(palette, cx))
+                    container.child(self.render_vault_section(palette, cx))
                 }
             }
             TabContent::Terminal(term_tab) => {
@@ -1831,7 +2536,36 @@ impl AppShell {
                     &on_close,
                 );
 
-                let ssh_monitor_bar = term_tab.ssh_host.as_ref().map(|host| {
+                let snippets_drawer_open = self.active_drawer == ActiveDrawer::TerminalSnippets;
+                let snippets_btn = div()
+                    .id(("term-snippets-btn", tab_id))
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(if snippets_drawer_open {
+                        palette.accent_soft
+                    } else {
+                        palette.bg
+                    })
+                    .border_1()
+                    .border_color(if snippets_drawer_open {
+                        palette.accent
+                    } else {
+                        palette.border
+                    })
+                    .text_color(if snippets_drawer_open {
+                        palette.accent
+                    } else {
+                        palette.text
+                    })
+                    .hover(|s| s.bg(palette.hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_terminal_snippets_drawer(window, cx);
+                    }))
+                    .child("✦ Snippets");
+
+                let terminal_toolbar = if let Some(host) = term_tab.ssh_host.as_ref() {
                     let show_monitor = term_tab.show_monitor;
                     let summary = if show_monitor {
                         term_tab
@@ -1897,6 +2631,7 @@ impl AppShell {
                                 .items_center()
                                 .flex_shrink_0()
                                 .gap(px(6.0))
+                                .child(snippets_btn)
                                 .child(
                                     div()
                                         .id(("ssh-monitor-toggle", tab_id))
@@ -1948,7 +2683,27 @@ impl AppShell {
                                         .child("Reconnect"),
                                 ),
                         )
-                });
+                } else {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .h(px(28.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .bg(palette.surface)
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .text_xs()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_color(palette.text_muted)
+                                .child(active_tab.title.clone()),
+                        )
+                        .child(snippets_btn)
+                };
 
                 container.child(
                     div()
@@ -1957,7 +2712,7 @@ impl AppShell {
                         .flex_1()
                         .size_full()
                         .overflow_hidden()
-                        .when_some(ssh_monitor_bar, |el, bar| el.child(bar))
+                        .child(terminal_toolbar)
                         .when(broadcast, |el| {
                             el.capture_key_down(cx.listener(
                                 move |this, event: &KeyDownEvent, _window, cx| {
@@ -2124,6 +2879,7 @@ impl AppShell {
                                 let title = item.title();
                                 let subtitle = item.subtitle();
                                 let badge = item.badge();
+                                let selected = idx == self.quick_connect_selected_idx;
                                 div()
                                     .id(("qc-item", idx))
                                     .flex()
@@ -2133,7 +2889,7 @@ impl AppShell {
                                     .px(px(10.0))
                                     .py(px(7.0))
                                     .rounded(px(6.0))
-                                    .bg(if idx == 0 {
+                                    .bg(if selected {
                                         palette.accent_soft
                                     } else {
                                         palette.bg
@@ -2302,7 +3058,7 @@ impl AppShell {
                                         .rounded(px(6.0))
                                         .bg(palette.accent)
                                         .text_xs()
-                                        .text_color(gpui::rgb(0xffffff))
+                                        .text_color(palette.accent_fg)
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.resolve_host_key(
@@ -2335,11 +3091,48 @@ impl Render for AppShell {
             });
         }
 
-        let palette = ThemePalette::for_mode(self.theme_mode);
+        let palette = self.theme.palette();
+        let has_confirm_delete = self.confirm_delete.is_some();
 
         div()
             .relative()
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                let key = event.keystroke.key.as_str();
+                if key == "escape" {
+                    if this.update_modal_open {
+                        if !matches!(this.update_status, UpdateUiState::Installing { .. }) {
+                            this.update_modal_open = false;
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.confirm_delete.is_some() {
+                        this.confirm_delete = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.quick_connect_open {
+                        this.quick_connect_open = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.active_drawer != ActiveDrawer::None {
+                        this.close_drawer(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                } else if has_confirm_delete && key == "enter" {
+                    this.execute_confirm_delete(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| {
+                this.check_for_updates(true, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.toggle_sidebar(cx);
             }))
@@ -2375,6 +3168,7 @@ impl Render for AppShell {
             .size_full()
             .bg(palette.bg)
             .text_color(palette.text)
+            // 1. Main shell
             .child(self.render_titlebar(palette, cx))
             .child(
                 div()
@@ -2389,11 +3183,29 @@ impl Render for AppShell {
                     .child(self.render_content(palette, cx)),
             )
             .child(self.render_statusbar(palette, cx))
+            // 2. ActiveDrawer
+            .when_some(self.render_active_drawer(palette, cx), |el, drawer| {
+                el.child(drawer)
+            })
+            // 3. QuickConnect modal
             .when(self.quick_connect_open, |el| {
                 el.child(self.render_quick_connect_modal(palette, cx))
             })
+            // 4. ConfirmDelete modal
+            .when_some(self.render_confirm_delete_modal(palette, cx), |el, modal| {
+                el.child(modal)
+            })
+            // 5. Software Update modal
+            .when(self.update_modal_open, |el| {
+                el.child(self.render_update_modal(palette, cx))
+            })
+            // 6. TOFU modal
             .when_some(self.render_tofu_modal(palette, cx), |el, modal| {
                 el.child(modal)
+            })
+            // 7. Toast overlay (bottom-right)
+            .when_some(self.render_toast_overlay(palette, cx), |el, toast| {
+                el.child(toast)
             })
     }
 }

@@ -1,6 +1,7 @@
 //! GPUI user interface shell, navigation, tabs, split panes, SFTP browser, and dialogs.
 
 pub mod actions;
+pub mod drawers;
 pub mod quick_connect;
 pub mod sftp_view;
 pub mod shell;
@@ -8,13 +9,15 @@ pub mod split_pane;
 pub mod ssh_helper;
 pub mod text_input;
 pub mod theme;
+pub mod updater;
 pub mod vault_views;
 
 pub use actions::{
-    CloseTab, Copy, Cut, LockVault, NewSftpTab, NewTab, Paste, Quit, Redo, SelectAll,
-    SplitHorizontal, SplitVertical, ToggleBroadcast, ToggleQuickConnect, ToggleSidebar,
+    CheckForUpdates, CloseTab, Copy, Cut, LockVault, NewSftpTab, NewTab, Paste, Quit, Redo,
+    SelectAll, SplitHorizontal, SplitVertical, ToggleBroadcast, ToggleQuickConnect, ToggleSidebar,
     ToggleTheme, Undo,
 };
+pub use drawers::{ActiveDrawer, ConfirmDeleteTarget, ToastNotice};
 pub use quick_connect::{PaletteItem, build_palette_items, fuzzy_match};
 pub use sftp_view::SftpTabView;
 pub use shell::{AppShell, SidebarSection, TabContent, TabItem};

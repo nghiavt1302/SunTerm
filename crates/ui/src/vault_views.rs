@@ -5,12 +5,14 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui::{
-    AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px,
+    AnyElement, AppContext, ClickEvent, ClipboardItem, Context, Hsla, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, div,
+    prelude::FluentBuilder, px,
 };
 use tc_core::{
-    AuthMethod, ForwardType, HighlightRule, Host, HostExtraConfig, LocalEditor, LoginScriptStep,
-    PortForwardRule, Protocol, Snippet, SshKeyMeta, default_highlight_rules,
+    AccentColor, AuthMethod, ForwardType, HighlightRule, Host, HostExtraConfig, HostViewMode,
+    LocalEditor, LoginScriptStep, PortForwardRule, Protocol, Snippet, SshKeyMeta,
+    default_highlight_rules,
 };
 use tc_ssh::{
     SshAuth, SshConnectConfig, SshConnection, TunnelStatus, compute_private_key_fingerprint,
@@ -20,10 +22,23 @@ use tc_terminal::{CompiledHighlightRule, TerminalColorScheme};
 use tc_vault::{SecretString, load_default_ssh_config};
 use uuid::Uuid;
 
-use crate::shell::{AppShell, HostTestStatus, SidebarSection};
+use crate::drawers::{ActiveDrawer, ConfirmDeleteTarget};
+use crate::quick_connect::fuzzy_match;
+use crate::shell::{AppShell, HostTestStatus, SidebarSection, UpdateUiState};
 use crate::ssh_helper::{build_ssh_config_for_host, default_username, expand_tilde};
 use crate::text_input::TextInput;
 use crate::theme::ThemePalette;
+use crate::updater;
+
+pub(crate) fn protocol_colors(proto: Protocol, palette: ThemePalette) -> (Hsla, Hsla) {
+    match proto {
+        Protocol::Ssh => (palette.proto_ssh, palette.proto_ssh_soft),
+        Protocol::Mosh => (palette.proto_mosh, palette.proto_mosh_soft),
+        Protocol::Serial => (palette.proto_serial, palette.proto_serial_soft),
+        Protocol::Telnet => (palette.proto_telnet, palette.proto_telnet_soft),
+        Protocol::Local => (palette.accent, palette.accent_soft),
+    }
+}
 
 impl AppShell {
     // -------------------------------------------------------------------------
@@ -75,7 +90,7 @@ impl AppShell {
                     Ok(Ok(())) => {
                         shell.vault_error = None;
                         shell.reload_vault_data();
-                        shell.set_banner("Vault initialized and unlocked.", false);
+                        shell.show_toast("Vault initialized and unlocked.", false, cx);
                     }
                     Ok(Err(err)) => {
                         shell.vault_error = Some(err.to_string());
@@ -122,7 +137,7 @@ impl AppShell {
                     Ok(Ok(())) => {
                         shell.vault_error = None;
                         shell.reload_vault_data();
-                        shell.set_banner("Vault unlocked.", false);
+                        shell.show_toast("Vault unlocked.", false, cx);
                     }
                     Ok(Err(err)) => {
                         shell.vault_error = Some(err.to_string());
@@ -145,7 +160,7 @@ impl AppShell {
             Ok(()) => {
                 self.vault_error = None;
                 self.reload_vault_data();
-                self.set_banner("Vault unlocked via macOS Keychain.", false);
+                self.show_toast("Vault unlocked via macOS Keychain.", false, cx);
             }
             Err(err) => {
                 self.vault_error = Some(format!("Keychain unlock failed: {err}"));
@@ -257,7 +272,7 @@ impl AppShell {
                                     .rounded(px(6.0))
                                     .bg(palette.accent)
                                     .text_sm()
-                                    .text_color(gpui::rgb(0xffffff))
+                                    .text_color(palette.accent_fg)
                                     .when(!unlocking, |el| el.cursor_pointer())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.vault_unlocking {
@@ -347,12 +362,20 @@ impl AppShell {
     // 1. Hosts Section
     // -------------------------------------------------------------------------
 
-    fn save_new_host(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_host_form(&mut self, cx: &mut Context<Self>) {
+        let (editing_id, clear_saved_secret) = match self.active_drawer {
+            ActiveDrawer::HostForm {
+                editing_id,
+                clear_saved_secret,
+                ..
+            } => (editing_id, clear_saved_secret),
+            _ => (None, false),
+        };
+
         let label = self.host_label_input.read(cx).value().trim().to_string();
         let hostname = self.host_hostname_input.read(cx).value().trim().to_string();
         if label.is_empty() || hostname.is_empty() {
-            self.set_banner("Host label and hostname/device are required.", true);
-            cx.notify();
+            self.show_toast("Host label and hostname/device are required.", true, cx);
             return;
         }
 
@@ -381,11 +404,11 @@ impl AppShell {
         };
         let identity_file = if is_ssh_key_auth && selected_key_id.is_none() {
             if key_path.is_empty() {
-                self.set_banner(
+                self.show_toast(
                     "Please enter/browse an SSH key file path or select a Vault key.",
                     true,
+                    cx,
                 );
-                cx.notify();
                 return;
             }
             Some(key_path)
@@ -410,10 +433,26 @@ impl AppShell {
             .parse::<u32>()
             .ok();
 
+        let existing = editing_id.and_then(|id| self.hosts.iter().find(|h| h.id == id).cloned());
         let now = Utc::now().timestamp();
+        let host_id = editing_id.unwrap_or_else(Uuid::now_v7);
+
+        let mut extra_config = existing
+            .as_ref()
+            .map(|h| h.extra_config.clone())
+            .unwrap_or_default();
+        extra_config.serial_baud_rate = if self.host_protocol == Protocol::Serial {
+            baud.or(Some(115_200))
+        } else {
+            None
+        };
+        extra_config.keepalive_secs = extra_config.keepalive_secs.or(Some(30));
+        extra_config.identity_file = identity_file;
+        extra_config.login_scripts = self.host_login_scripts.clone();
+
         let host = Host {
-            id: Uuid::now_v7(),
-            group_id: self.selected_group_filter,
+            id: host_id,
+            group_id: self.host_selected_group_id,
             label: label.clone(),
             protocol: self.host_protocol,
             hostname: Some(hostname),
@@ -430,24 +469,14 @@ impl AppShell {
             },
             ssh_key_id: selected_key_id,
             jump_host_id: if self.host_protocol == Protocol::Ssh {
-                self.host_selected_jump_id
+                self.host_selected_jump_id.filter(|jid| *jid != host_id)
             } else {
                 None
             },
             tags,
-            extra_config: HostExtraConfig {
-                serial_baud_rate: if self.host_protocol == Protocol::Serial {
-                    baud.or(Some(115_200))
-                } else {
-                    None
-                },
-                keepalive_secs: Some(30),
-                identity_file,
-                login_scripts: self.host_login_scripts.clone(),
-                ..Default::default()
-            },
-            last_connected: None,
-            created_at: now,
+            extra_config,
+            last_connected: existing.as_ref().and_then(|h| h.last_connected),
+            created_at: existing.as_ref().map(|h| h.created_at).unwrap_or(now),
             updated_at: now,
         };
 
@@ -465,27 +494,35 @@ impl AppShell {
 
         match self.vault.upsert_host(&host, secret_opt) {
             Ok(()) => {
+                if editing_id.is_some() && secret_opt.is_none() && clear_saved_secret {
+                    let _ = self.vault.clear_host_password(&host_id.to_string());
+                }
                 self.host_label_input.update(cx, |i, cx| i.clear(cx));
                 self.host_hostname_input.update(cx, |i, cx| i.clear(cx));
                 self.host_password_input.update(cx, |i, cx| i.clear(cx));
                 self.host_key_path_input.update(cx, |i, cx| i.clear(cx));
-                self.host_key_passphrase_input.update(cx, |i, cx| i.clear(cx));
+                self.host_key_passphrase_input
+                    .update(cx, |i, cx| i.clear(cx));
                 self.host_selected_key_id = None;
                 self.host_tags_input.update(cx, |i, cx| i.clear(cx));
                 self.clear_login_script_draft(cx);
                 self.host_test_status = None;
-                self.show_add_host = false;
+                self.active_drawer = ActiveDrawer::None;
                 self.reload_vault_data();
-                self.set_banner(format!("Saved host '{label}'."), false);
+                let verb = if editing_id.is_some() {
+                    "Updated"
+                } else {
+                    "Saved"
+                };
+                self.show_toast(format!("{verb} host '{label}'."), false, cx);
             }
             Err(err) => {
-                self.set_banner(format!("Failed to save host: {err}"), true);
+                self.show_toast(format!("Failed to save host: {err}"), true, cx);
             }
         }
-        cx.notify();
     }
 
-    fn add_login_script_step(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn add_login_script_step(&mut self, cx: &mut Context<Self>) {
         let expect = self
             .host_script_expect_input
             .read(cx)
@@ -494,8 +531,7 @@ impl AppShell {
             .to_string();
         let send = self.host_script_send_input.read(cx).value().to_string();
         if send.is_empty() {
-            self.set_banner("Login script 'Send' command is required.", true);
-            cx.notify();
+            self.show_toast("Login script 'Send' command is required.", true, cx);
             return;
         }
         self.host_login_scripts.push(LoginScriptStep {
@@ -512,7 +548,7 @@ impl AppShell {
         cx.notify();
     }
 
-    fn clear_login_script_draft(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn clear_login_script_draft(&mut self, cx: &mut Context<Self>) {
         self.host_login_scripts.clear();
         self.host_script_expect_input
             .update(cx, |i, cx| i.clear(cx));
@@ -520,7 +556,7 @@ impl AppShell {
         self.host_script_is_regex = false;
     }
 
-    fn test_new_host_connection(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn test_new_host_connection(&mut self, cx: &mut Context<Self>) {
         if matches!(self.host_test_status, Some(HostTestStatus::Testing)) {
             return;
         }
@@ -699,17 +735,34 @@ impl AppShell {
             username
         };
 
+        let saved_secret_for_edit = match self.active_drawer {
+            ActiveDrawer::HostForm {
+                editing_id: Some(id),
+                has_saved_secret: true,
+                clear_saved_secret: false,
+                ..
+            } => self
+                .vault
+                .get_host_password(&id.to_string())
+                .ok()
+                .flatten(),
+            _ => None,
+        };
+
         let auth = match self.host_auth_method {
             AuthMethod::Agent => SshAuth::Agent,
             AuthMethod::Password => {
-                if password.is_empty() {
+                if !password.is_empty() {
+                    SshAuth::Password(SecretString::new(password))
+                } else if let Some(saved) = saved_secret_for_edit {
+                    SshAuth::Password(saved)
+                } else {
                     self.host_test_status = Some(HostTestStatus::Failed(
                         "Password is required for Password authentication.".to_string(),
                     ));
                     cx.notify();
                     return;
                 }
-                SshAuth::Password(SecretString::new(password))
             }
             AuthMethod::Key => {
                 if let Some(key_id) = self.host_selected_key_id {
@@ -736,10 +789,10 @@ impl AppShell {
                             return;
                         }
                     };
-                    let passphrase = if key_passphrase.is_empty() {
-                        None
-                    } else {
+                    let passphrase = if !key_passphrase.is_empty() {
                         Some(SecretString::new(key_passphrase))
+                    } else {
+                        saved_secret_for_edit
                     };
                     SshAuth::PrivateKey {
                         pem: SecretString::new(raw_pem),
@@ -855,14 +908,12 @@ impl AppShell {
         let imported = match load_default_ssh_config() {
             Ok(list) => list,
             Err(err) => {
-                self.set_banner(format!("Could not read ~/.ssh/config: {err}"), true);
-                cx.notify();
+                self.show_toast(format!("Could not read ~/.ssh/config: {err}"), true, cx);
                 return;
             }
         };
         if imported.is_empty() {
-            self.set_banner("No hosts found in ~/.ssh/config.", false);
-            cx.notify();
+            self.show_toast("No hosts found in ~/.ssh/config.", false, cx);
             return;
         }
 
@@ -901,8 +952,35 @@ impl AppShell {
             }
         }
         self.reload_vault_data();
-        self.set_banner(format!("Imported {count} host(s) from ~/.ssh/config."), false);
-        cx.notify();
+        self.show_toast(
+            format!("Imported {count} host(s) from ~/.ssh/config."),
+            false,
+            cx,
+        );
+    }
+
+    fn toggle_host_pin(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
+        let Some(mut host) = self.hosts.iter().find(|h| h.id == host_id).cloned() else {
+            return;
+        };
+        host.extra_config.pinned = !host.extra_config.pinned;
+        host.updated_at = Utc::now().timestamp();
+        match self.vault.upsert_host(&host, None) {
+            Ok(()) => {
+                self.reload_vault_data();
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(format!("Failed to update pin: {err}"), true, cx);
+            }
+        }
+    }
+
+    fn set_host_view_mode(&mut self, mode: HostViewMode, cx: &mut Context<Self>) {
+        self.host_view_mode = mode;
+        let mut prefs = self.terminal_prefs.clone();
+        prefs.host_view_mode = mode;
+        self.apply_terminal_prefs(prefs, cx);
     }
 
     fn render_hosts_section(
@@ -910,7 +988,8 @@ impl AppShell {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let filtered_hosts: Vec<Host> = self
+        let query = self.host_search_query.trim();
+        let mut filtered_hosts: Vec<Host> = self
             .hosts
             .iter()
             .filter(|h| {
@@ -918,15 +997,42 @@ impl AppShell {
                     .map(|gid| h.group_id == Some(gid))
                     .unwrap_or(true)
             })
+            .filter(|h| {
+                self.host_protocol_filter
+                    .map(|p| h.protocol == p)
+                    .unwrap_or(true)
+            })
+            .filter(|h| {
+                if query.is_empty() {
+                    return true;
+                }
+                let hay = format!(
+                    "{} {} {} {}",
+                    h.label,
+                    h.hostname.as_deref().unwrap_or(""),
+                    h.username.as_deref().unwrap_or(""),
+                    h.tags.join(" ")
+                );
+                fuzzy_match(&hay, query)
+            })
             .cloned()
             .collect();
 
-        let ssh_hosts_for_jump: Vec<(Uuid, String)> = self
-            .hosts
-            .iter()
-            .filter(|h| h.protocol == Protocol::Ssh)
-            .map(|h| (h.id, h.label.clone()))
-            .collect();
+        filtered_hosts.sort_by(|a, b| {
+            b.extra_config
+                .pinned
+                .cmp(&a.extra_config.pinned)
+                .then_with(|| b.last_connected.cmp(&a.last_connected))
+                .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+        });
+
+        let proto_filters: [(Option<Protocol>, &str); 5] = [
+            (None, "All"),
+            (Some(Protocol::Ssh), "SSH"),
+            (Some(Protocol::Mosh), "Mosh"),
+            (Some(Protocol::Serial), "Serial"),
+            (Some(Protocol::Telnet), "Telnet"),
+        ];
 
         div()
             .id("hosts-scroll")
@@ -936,14 +1042,15 @@ impl AppShell {
             .h_full()
             .overflow_y_scroll()
             .p(px(24.0))
-            .gap(px(16.0))
-            // Header + toolbar
+            .gap(px(14.0))
+            // Header + primary actions
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
@@ -954,13 +1061,18 @@ impl AppShell {
                                 div()
                                     .text_xs()
                                     .text_color(palette.text_muted)
-                                    .child(format!("{} saved host(s)", filtered_hosts.len())),
+                                    .child(format!(
+                                        "{} of {} host(s)",
+                                        filtered_hosts.len(),
+                                        self.hosts.len()
+                                    )),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_row()
+                            .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
@@ -970,12 +1082,10 @@ impl AppShell {
                                     .rounded(px(6.0))
                                     .bg(palette.accent)
                                     .text_xs()
-                                    .text_color(gpui::rgb(0xffffff))
+                                    .text_color(palette.accent_fg)
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_add_host = !this.show_add_host;
-                                        this.host_test_status = None;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_add_host_drawer(window, cx);
                                     }))
                                     .child("+ Add Host"),
                             )
@@ -1017,906 +1127,831 @@ impl AppShell {
                             ),
                     ),
             )
-            // Group filter pills
-            .when(!self.groups.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .id("group-filter-all")
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(12.0))
-                                .text_xs()
-                                .bg(if self.selected_group_filter.is_none() {
-                                    palette.accent_soft
-                                } else {
-                                    palette.surface
-                                })
-                                .text_color(if self.selected_group_filter.is_none() {
-                                    palette.accent
-                                } else {
-                                    palette.text_muted
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.selected_group_filter = None;
-                                    cx.notify();
-                                }))
-                                .child("All"),
-                        )
-                        .children(self.groups.iter().enumerate().map(|(idx, grp)| {
-                            let gid = grp.id;
-                            let active = self.selected_group_filter == Some(gid);
-                            div()
-                                .id(("group-filter", idx))
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(12.0))
-                                .text_xs()
-                                .bg(if active {
-                                    palette.accent_soft
-                                } else {
-                                    palette.surface
-                                })
-                                .text_color(if active {
-                                    palette.accent
-                                } else {
-                                    palette.text_muted
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_group_filter = Some(gid);
-                                    cx.notify();
-                                }))
-                                .child(grp.name.clone())
-                        })),
-                )
-            })
-            // Inline Add Host form
-            .when(self.show_add_host, |el| {
-                let protocols = [
-                    Protocol::Ssh,
-                    Protocol::Mosh,
-                    Protocol::Serial,
-                    Protocol::Telnet,
-                ];
-                let auths = [AuthMethod::Agent, AuthMethod::Password, AuthMethod::Key];
-
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .p(px(16.0))
-                        .gap(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(div().text_sm().text_color(palette.text).child("New Host"))
-                        // Protocol selector
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(6.0))
-                                .children(protocols.into_iter().enumerate().map(|(i, proto)| {
-                                    let active = self.host_protocol == proto;
-                                    div()
-                                        .id(("add-host-proto", i))
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .text_xs()
-                                        .bg(if active {
-                                            palette.accent
-                                        } else {
-                                            palette.bg
-                                        })
-                                        .text_color(if active {
-                                            gpui::rgb(0xffffff).into()
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.host_protocol = proto;
-                                            this.host_test_status = None;
-                                            let default_port = proto
-                                                .default_port()
-                                                .map(|p| p.to_string())
-                                                .unwrap_or_default();
-                                            this.host_port_input
-                                                .update(cx, |inp, cx| inp.set_value(default_port, cx));
-                                            cx.notify();
-                                        }))
-                                        .child(proto.label())
-                                })),
-                        )
-                        // Label + Hostname
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(8.0))
-                                .child(div().flex_1().child(self.host_label_input.clone()))
-                                .child(div().flex_1().child(self.host_hostname_input.clone())),
-                        )
-                        // Serial ports quick picker
-                        .when(self.host_protocol == Protocol::Serial, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(div().w(px(220.0)).child(self.host_baud_input.clone()))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .gap(px(6.0))
-                                            .children(self.serial_ports.iter().enumerate().map(
-                                                |(idx, sp)| {
-                                                    let name = sp.port_name.clone();
-                                                    div()
-                                                        .id(("serial-port-pick", idx))
-                                                        .px(px(8.0))
-                                                        .py(px(3.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(palette.bg)
-                                                        .border_1()
-                                                        .border_color(palette.border)
-                                                        .text_xs()
-                                                        .text_color(palette.accent)
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.host_hostname_input.update(
-                                                                    cx,
-                                                                    |inp, cx| {
-                                                                        inp.set_value(
-                                                                            name.clone(),
-                                                                            cx,
-                                                                        )
-                                                                    },
-                                                                );
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(format!(
-                                                            "{} ({})",
-                                                            sp.port_name, sp.port_type
-                                                        ))
-                                                },
-                                            )),
-                                    ),
-                            )
-                        })
-                        // Port + Username (non-Serial)
-                        .when(self.host_protocol != Protocol::Serial, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(8.0))
-                                    .child(div().w(px(140.0)).child(self.host_port_input.clone()))
-                                    .child(div().flex_1().child(self.host_username_input.clone())),
-                            )
-                        })
-                        // SSH Auth options & Jump Host
-                        .when(self.host_protocol == Protocol::Ssh, |el| {
-                            el.child(
+            // Search + Protocol filter pills + Grid/List toggle
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .min_w(px(220.0))
+                            .max_w(px(340.0))
+                            .flex_1()
+                            .child(self.host_search_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.text_muted)
-                                            .child("Auth:"),
-                                    )
-                                    .children(auths.into_iter().enumerate().map(|(i, am)| {
-                                        let active = self.host_auth_method == am;
-                                        div()
-                                            .id(("add-host-auth", i))
-                                            .px(px(8.0))
-                                            .py(px(4.0))
-                                            .rounded(px(4.0))
-                                            .text_xs()
-                                            .bg(if active {
-                                                palette.accent_soft
-                                            } else {
-                                                palette.bg
-                                            })
-                                            .text_color(if active {
-                                                palette.accent
-                                            } else {
-                                                palette.text_muted
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.host_auth_method = am;
-                                                cx.notify();
-                                            }))
-                                            .child(am.label())
-                                    })),
-                            )
-                            .when(self.host_auth_method == AuthMethod::Password, |el| {
-                                el.child(self.host_password_input.clone())
-                            })
-                            .when(self.host_auth_method == AuthMethod::Key, |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(8.0))
-                                        .child(
+                                    .gap(px(4.0))
+                                    .children(proto_filters.into_iter().enumerate().map(
+                                        |(idx, (proto, label))| {
+                                            let active = self.host_protocol_filter == proto;
                                             div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .child(self.host_key_path_input.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("browse-ssh-key-btn")
-                                                        .px(px(12.0))
-                                                        .py(px(7.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(palette.bg)
-                                                        .border_1()
-                                                        .border_color(palette.border)
-                                                        .text_xs()
-                                                        .text_color(palette.text)
-                                                        .hover(|s| s.bg(palette.hover))
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(|_this, _, _, cx| {
-                                                            let rx = cx.prompt_for_paths(
-                                                                gpui::PathPromptOptions {
-                                                                    files: true,
-                                                                    directories: false,
-                                                                    multiple: false,
-                                                                    prompt: Some(
-                                                                        "Select SSH Private Key"
-                                                                            .into(),
-                                                                    ),
-                                                                },
-                                                            );
-                                                            cx.spawn(async move |this: WeakEntity<Self>, cx| {
-                                                                if let Ok(Ok(Some(paths))) = rx.await {
-                                                                    if let Some(path) = paths.into_iter().next() {
-                                                                        let path_str = path.to_string_lossy().into_owned();
-                                                                        let _ = this.update(cx, |shell, cx| {
-                                                                            shell.host_key_path_input.update(cx, |inp, cx| {
-                                                                                inp.set_value(path_str, cx);
-                                                                            });
-                                                                            shell.host_selected_key_id = None;
-                                                                            cx.notify();
-                                                                        });
-                                                                    }
-                                                                }
-                                                            })
-                                                            .detach();
-                                                        }))
-                                                        .child("Browse..."),
-                                                ),
-                                        )
-                                        .when(self.host_selected_key_id.is_none(), |el| {
-                                            el.child(self.host_key_passphrase_input.clone())
-                                        })
-                                        .when(!self.ssh_keys.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(palette.text_muted)
-                                                            .child("Or Vault Keychain:"),
-                                                    )
-                                                    .children(self.ssh_keys.iter().enumerate().map(
-                                                        |(idx, k)| {
-                                                            let kid = k.id;
-                                                            let active =
-                                                                self.host_selected_key_id
-                                                                    == Some(kid);
-                                                            div()
-                                                                .id(("pick-ssh-key", idx))
-                                                                .px(px(8.0))
-                                                                .py(px(3.0))
-                                                                .rounded(px(4.0))
-                                                                .text_xs()
-                                                                .bg(if active {
-                                                                    palette.accent_soft
-                                                                } else {
-                                                                    palette.bg
-                                                                })
-                                                                .text_color(if active {
-                                                                    palette.accent
-                                                                } else {
-                                                                    palette.text
-                                                                })
-                                                                .cursor_pointer()
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.host_selected_key_id =
-                                                                            Some(kid);
-                                                                        this.host_key_path_input
-                                                                            .update(cx, |inp, cx| {
-                                                                                inp.clear(cx);
-                                                                            });
-                                                                        cx.notify();
-                                                                    },
-                                                                ))
-                                                                .child(k.name.clone())
-                                                        },
-                                                    )),
-                                            )
-                                        }),
-                                )
-                            })
-                            .when(!ssh_hosts_for_jump.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
+                                                .id(("host-proto-filter", idx))
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
                                                 .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child("Jump Host:"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("jump-host-none")
-                                                .px(px(8.0))
-                                                .py(px(3.0))
-                                                .rounded(px(4.0))
-                                                .text_xs()
-                                                .bg(if self.host_selected_jump_id.is_none() {
+                                                .bg(if active {
                                                     palette.accent_soft
                                                 } else {
-                                                    palette.bg
+                                                    palette.surface
                                                 })
-                                                .text_color(palette.text)
+                                                .border_1()
+                                                .border_color(if active {
+                                                    palette.accent
+                                                } else {
+                                                    palette.border
+                                                })
+                                                .text_color(if active {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text_muted
+                                                })
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.host_selected_jump_id = None;
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.host_protocol_filter = proto;
                                                     cx.notify();
                                                 }))
-                                                .child("None"),
-                                        )
-                                        .children(ssh_hosts_for_jump.into_iter().enumerate().map(
-                                            |(idx, (hid, hlabel))| {
-                                                let active =
-                                                    self.host_selected_jump_id == Some(hid);
-                                                div()
-                                                    .id(("jump-host-pick", idx))
-                                                    .px(px(8.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(4.0))
-                                                    .text_xs()
-                                                    .bg(if active {
-                                                        palette.accent_soft
-                                                    } else {
-                                                        palette.bg
-                                                    })
-                                                    .text_color(palette.text)
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.host_selected_jump_id = Some(hid);
-                                                        cx.notify();
-                                                    }))
-                                                    .child(hlabel)
-                                            },
-                                        )),
-                                )
-                            })
-                        })
-                        .child(self.host_tags_input.clone())
-                        // Login Scripts (Expect -> Send) for SSH, Telnet, Serial
-                        .when(
-                            matches!(
-                                self.host_protocol,
-                                Protocol::Ssh | Protocol::Telnet | Protocol::Serial
-                            ),
-                            |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .p(px(10.0))
-                                        .gap(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(palette.bg)
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child("Login Scripts (Expect → Send)"),
-                                        )
-                                        .when(!self.host_login_scripts.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.0))
-                                                    .children(
-                                                        self.host_login_scripts
-                                                            .iter()
-                                                            .enumerate()
-                                                            .map(|(idx, step)| {
-                                                                div()
-                                                                    .flex()
-                                                                    .flex_row()
-                                                                    .items_center()
-                                                                    .justify_between()
-                                                                    .px(px(8.0))
-                                                                    .py(px(4.0))
-                                                                    .rounded(px(4.0))
-                                                                    .bg(palette.surface)
-                                                                    .border_1()
-                                                                    .border_color(palette.border)
-                                                                    .gap(px(8.0))
-                                                                    .text_xs()
-                                                                    .child(
-                                                                        div()
-                                                                            .flex()
-                                                                            .flex_row()
-                                                                            .items_center()
-                                                                            .gap(px(6.0))
-                                                                            .flex_1()
-                                                                            .overflow_hidden()
-                                                                            .text_color(
-                                                                                palette.text,
-                                                                            )
-                                                                            .child(format!(
-                                                                                "{}. Expect \"{}\" → Send \"{}\"",
-                                                                                idx + 1,
-                                                                                step.expect,
-                                                                                step.send
-                                                                            ))
-                                                                            .when(
-                                                                                step.is_regex,
-                                                                                |el| {
-                                                                                    el.child(
-                                                                                        div()
-                                                                                            .px(px(5.0))
-                                                                                            .py(px(1.0))
-                                                                                            .rounded(px(3.0))
-                                                                                            .bg(palette.accent_soft)
-                                                                                            .text_color(palette.accent)
-                                                                                            .child("Regex"),
-                                                                                    )
-                                                                                },
-                                                                            ),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .id((
-                                                                                "remove-login-step",
-                                                                                idx,
-                                                                            ))
-                                                                            .px(px(6.0))
-                                                                            .py(px(1.0))
-                                                                            .rounded(px(3.0))
-                                                                            .bg(palette.danger_soft)
-                                                                            .text_color(
-                                                                                palette.danger,
-                                                                            )
-                                                                            .cursor_pointer()
-                                                                            .on_click(cx.listener(
-                                                                                move |this, _, _, cx| {
-                                                                                    if idx < this.host_login_scripts.len() {
-                                                                                        this.host_login_scripts.remove(idx);
-                                                                                        cx.notify();
-                                                                                    }
-                                                                                },
-                                                                            ))
-                                                                            .child("×"),
-                                                                    )
-                                                            }),
-                                                    ),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .child(self.host_script_expect_input.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .child(self.host_script_send_input.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("host-script-regex-toggle")
-                                                        .px(px(8.0))
-                                                        .py(px(6.0))
-                                                        .rounded(px(5.0))
-                                                        .border_1()
-                                                        .border_color(if self.host_script_is_regex {
-                                                            palette.accent
-                                                        } else {
-                                                            palette.border
-                                                        })
-                                                        .bg(if self.host_script_is_regex {
-                                                            palette.accent_soft
-                                                        } else {
-                                                            palette.surface
-                                                        })
-                                                        .text_xs()
-                                                        .text_color(if self.host_script_is_regex {
-                                                            palette.accent
-                                                        } else {
-                                                            palette.text_muted
-                                                        })
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.host_script_is_regex =
-                                                                !this.host_script_is_regex;
-                                                            cx.notify();
-                                                        }))
-                                                        .child("Regex"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id("host-script-add-step")
-                                                        .px(px(10.0))
-                                                        .py(px(6.0))
-                                                        .rounded(px(5.0))
-                                                        .bg(palette.accent)
-                                                        .text_xs()
-                                                        .text_color(gpui::rgb(0xffffff))
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.add_login_script_step(cx);
-                                                        }))
-                                                        .child("+ Add Step"),
-                                                ),
-                                        ),
-                                )
-                            },
-                        )
-                        .when_some(self.host_test_status.clone(), |el, status| {
-                            let (bg, fg, msg) = match status {
-                                HostTestStatus::Testing => (
-                                    palette.accent_soft,
-                                    palette.accent,
-                                    "Testing connection...".to_string(),
-                                ),
-                                HostTestStatus::Success(m) => {
-                                    (palette.success_soft, palette.success, format!("✓ {m}"))
-                                }
-                                HostTestStatus::Failed(m) => {
-                                    (palette.danger_soft, palette.danger, format!("✕ {m}"))
-                                }
-                            };
-                            el.child(
-                                div()
-                                    .px(px(10.0))
-                                    .py(px(7.0))
-                                    .rounded(px(6.0))
-                                    .bg(bg)
-                                    .text_xs()
-                                    .text_color(fg)
-                                    .child(msg),
+                                                .child(label)
+                                        },
+                                    )),
                             )
-                        })
-                        .child({
-                            let is_testing = matches!(
-                                self.host_test_status,
-                                Some(HostTestStatus::Testing)
-                            );
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .id("test-add-host")
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(6.0))
-                                        .bg(palette.bg)
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .text_xs()
-                                        .text_color(if is_testing {
-                                            palette.text_muted
-                                        } else {
-                                            palette.text
-                                        })
-                                        .when(!is_testing, |btn| {
-                                            btn.hover(|s| s.bg(palette.hover))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.test_new_host_connection(cx);
-                                                }))
-                                        })
-                                        .child(if is_testing {
-                                            "Testing..."
-                                        } else {
-                                            "Test Connection"
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .id("cancel-add-host")
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(6.0))
-                                        .bg(palette.bg)
-                                        .border_1()
-                                        .border_color(palette.border)
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.host_key_path_input
-                                                .update(cx, |i, cx| i.clear(cx));
-                                            this.host_key_passphrase_input
-                                                .update(cx, |i, cx| i.clear(cx));
-                                            this.host_selected_key_id = None;
-                                            this.clear_login_script_draft(cx);
-                                            this.host_test_status = None;
-                                            this.show_add_host = false;
-                                            cx.notify();
-                                        }))
-                                        .child("Cancel"),
-                                )
-                                .child(
-                                    div()
-                                        .id("save-add-host")
-                                        .px(px(14.0))
-                                        .py(px(6.0))
-                                        .rounded(px(6.0))
-                                        .bg(palette.accent)
-                                        .text_xs()
-                                        .text_color(gpui::rgb(0xffffff))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_new_host(cx);
-                                        }))
-                                        .child("Save Host"),
-                                )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(palette.surface)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .p(px(2.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .id("host-view-grid")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .text_xs()
+                                            .bg(if self.host_view_mode == HostViewMode::Grid {
+                                                palette.accent_soft
+                                            } else {
+                                                palette.surface
+                                            })
+                                            .text_color(
+                                                if self.host_view_mode == HostViewMode::Grid {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text_muted
+                                                },
+                                            )
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_host_view_mode(HostViewMode::Grid, cx);
+                                            }))
+                                            .child("Grid"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("host-view-list")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .text_xs()
+                                            .bg(if self.host_view_mode == HostViewMode::List {
+                                                palette.accent_soft
+                                            } else {
+                                                palette.surface
+                                            })
+                                            .text_color(
+                                                if self.host_view_mode == HostViewMode::List {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text_muted
+                                                },
+                                            )
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_host_view_mode(HostViewMode::List, cx);
+                                            }))
+                                            .child("List"),
+                                    ),
+                            ),
+                    ),
+            )
+            // Group filter pills row (+ Group button)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("group-filter-all")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(12.0))
+                            .text_xs()
+                            .bg(if self.selected_group_filter.is_none() {
+                                palette.accent_soft
+                            } else {
+                                palette.surface
+                            })
+                            .border_1()
+                            .border_color(if self.selected_group_filter.is_none() {
+                                palette.accent
+                            } else {
+                                palette.border
+                            })
+                            .text_color(if self.selected_group_filter.is_none() {
+                                palette.accent
+                            } else {
+                                palette.text_muted
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selected_group_filter = None;
+                                cx.notify();
+                            }))
+                            .child("All Groups"),
+                    )
+                    .children(self.groups.iter().enumerate().map(|(idx, grp)| {
+                        let gid = grp.id;
+                        let grp_edit = grp.clone();
+                        let grp_name_del = grp.name.clone();
+                        let active = self.selected_group_filter == Some(gid);
+                        div()
+                            .id(("group-filter-pill", idx))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(12.0))
+                            .text_xs()
+                            .bg(if active {
+                                palette.accent_soft
+                            } else {
+                                palette.surface
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                palette.accent
+                            } else {
+                                palette.border
+                            })
+                            .text_color(if active {
+                                palette.accent
+                            } else {
+                                palette.text_muted
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_group_filter = Some(gid);
+                                cx.notify();
+                            }))
+                            .child(grp.name.clone())
+                            .child(
+                                div()
+                                    .id(("group-edit-btn", idx))
+                                    .px(px(2.0))
+                                    .rounded(px(3.0))
+                                    .text_color(palette.text_muted)
+                                    .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_edit_group_drawer(&grp_edit, window, cx);
+                                    }))
+                                    .child("✎"),
+                            )
+                            .child(
+                                div()
+                                    .id(("group-del-btn", idx))
+                                    .px(px(2.0))
+                                    .rounded(px(3.0))
+                                    .text_color(palette.text_muted)
+                                    .hover(|s| s.bg(palette.danger_soft).text_color(palette.danger))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.request_confirm_delete(
+                                            ConfirmDeleteTarget::Group {
+                                                id: gid,
+                                                name: grp_name_del.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("×"),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .id("btn-add-group")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(12.0))
+                            .bg(palette.surface)
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_add_group_drawer(window, cx);
+                            }))
+                            .child("+ Group"),
+                    ),
+            )
+            // Empty state
+            .when(filtered_hosts.is_empty(), |el| {
+                el.child(
+                    div()
+                        .p(px(20.0))
+                        .rounded(px(8.0))
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .text_sm()
+                        .text_color(palette.text_muted)
+                        .child(if self.hosts.is_empty() {
+                            "No hosts yet. Click '+ Add Host' or 'Import ~/.ssh/config' to get started."
+                        } else {
+                            "No hosts match the current search or filter."
                         }),
                 )
             })
-            // Host cards list
+            // Grid mode
+            .when(
+                !filtered_hosts.is_empty() && self.host_view_mode == HostViewMode::Grid,
+                |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(12.0))
+                            .children(filtered_hosts.iter().enumerate().map(|(idx, host)| {
+                                self.render_host_card(idx, host, palette, cx)
+                            })),
+                    )
+                },
+            )
+            // Compact List mode
+            .when(
+                !filtered_hosts.is_empty() && self.host_view_mode == HostViewMode::List,
+                |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .children(filtered_hosts.iter().enumerate().map(|(idx, host)| {
+                                self.render_host_list_row(idx, host, palette, cx)
+                            })),
+                    )
+                },
+            )
+    }
+
+    fn format_host_address(host: &Host) -> String {
+        match host.protocol {
+            Protocol::Serial => format!(
+                "{} @ {} baud",
+                host.hostname.as_deref().unwrap_or("—"),
+                host.extra_config.serial_baud_rate.unwrap_or(115_200)
+            ),
+            _ => format!(
+                "{}@{}:{}",
+                host.username.as_deref().unwrap_or("—"),
+                host.hostname.as_deref().unwrap_or("—"),
+                host.port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "—".to_string())
+            ),
+        }
+    }
+
+    fn render_host_card(
+        &self,
+        idx: usize,
+        host: &Host,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let host_dbl = host.clone();
+        let host_conn = host.clone();
+        let host_sftp = host.clone();
+        let host_edit = host.clone();
+        let host_dup = host.clone();
+        let host_id = host.id;
+        let host_label = host.label.clone();
+        let is_ssh = host.protocol == Protocol::Ssh;
+        let is_connected = is_ssh && self.ssh_pool.is_connected(host.id);
+        let pinned = host.extra_config.pinned;
+        let (proto_fg, proto_bg) = protocol_colors(host.protocol, palette);
+        let addr = Self::format_host_address(host);
+
+        div()
+            .id(("host-card", idx))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .min_w(px(280.0))
+            .flex_1()
+            .p(px(14.0))
+            .gap(px(10.0))
+            .rounded(px(8.0))
+            .bg(palette.surface)
+            .border_1()
+            .border_color(palette.border)
+            .hover(|s| s.border_color(palette.accent))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.connect_host(host_dbl.clone(), cx);
+                }
+            }))
+            // Top row: status dot, label, protocol badge, pin
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .when(filtered_hosts.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .p(px(20.0))
-                                .rounded(px(8.0))
-                                .bg(palette.surface)
-                                .border_1()
-                                .border_color(palette.border)
-                                .text_sm()
-                                .text_color(palette.text_muted)
-                                .child("No hosts yet. Click '+ Add Host' or 'Import ~/.ssh/config' to get started."),
-                        )
-                    })
-                    .children(filtered_hosts.into_iter().enumerate().map(|(idx, host)| {
-                        let host_for_conn = host.clone();
-                        let host_for_sftp = host.clone();
-                        let host_id = host.id.to_string();
-                        let is_ssh = host.protocol == Protocol::Ssh;
-                        let addr = match host.protocol {
-                            Protocol::Serial => format!(
-                                "{} @ {} baud",
-                                host.hostname.as_deref().unwrap_or("—"),
-                                host.extra_config.serial_baud_rate.unwrap_or(115_200)
-                            ),
-                            _ => format!(
-                                "{}@{}:{}",
-                                host.username.as_deref().unwrap_or("—"),
-                                host.hostname.as_deref().unwrap_or("—"),
-                                host.port
-                                    .map(|p| p.to_string())
-                                    .unwrap_or_else(|| "—".to_string())
-                            ),
-                        };
-
+                    .gap(px(6.0))
+                    .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .p(px(14.0))
-                            .rounded(px(8.0))
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.border)
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(palette.text)
-                                                    .child(host.label.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(palette.accent_soft)
-                                                    .text_xs()
-                                                    .text_color(palette.accent)
-                                                    .child(host.protocol.label()),
-                                            )
-                                            .when_some(
-                                                host.extra_config
-                                                    .identity_file
-                                                    .as_deref()
-                                                    .map(str::trim)
-                                                    .filter(|s| !s.is_empty())
-                                                    .map(|raw| {
-                                                        std::path::Path::new(raw)
-                                                            .file_name()
-                                                            .and_then(|n| n.to_str())
-                                                            .unwrap_or(raw)
-                                                            .to_string()
-                                                    }),
-                                                |el, key_name| {
-                                                    el.child(
-                                                        div()
-                                                            .px(px(6.0))
-                                                            .py(px(1.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(palette.bg)
-                                                            .border_1()
-                                                            .border_color(palette.border)
-                                                            .text_xs()
-                                                            .text_color(palette.text_muted)
-                                                            .child(format!("key: {key_name}")),
-                                                    )
-                                                },
-                                            )
-                                            .when(!host.extra_config.login_scripts.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .px(px(6.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(palette.bg)
-                                                        .border_1()
-                                                        .border_color(palette.border)
-                                                        .text_xs()
-                                                        .text_color(palette.text_muted)
-                                                        .child(format!(
-                                                            "scripts: {}",
-                                                            host.extra_config.login_scripts.len()
-                                                        )),
-                                                )
-                                            })
-                                            .children(host.tags.iter().map(|t| {
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(palette.bg)
-                                                    .border_1()
-                                                    .border_color(palette.border)
-                                                    .text_xs()
-                                                    .text_color(palette.text_muted)
-                                                    .child(t.clone())
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.text_muted)
-                                            .child(addr),
-                                    ),
-                            )
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(7.0))
+                                    .overflow_hidden()
                                     .child(
                                         div()
-                                            .id(("host-connect", idx))
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(5.0))
-                                            .bg(palette.accent)
-                                            .text_xs()
-                                            .text_color(gpui::rgb(0xffffff))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.connect_host(host_for_conn.clone(), cx);
-                                            }))
-                                            .child("Connect"),
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(if is_connected {
+                                                palette.success
+                                            } else {
+                                                palette.text_muted
+                                            }),
                                     )
-                                    .when(is_ssh, |el| {
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(palette.text)
+                                            .overflow_hidden()
+                                            .child(host.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .flex_shrink_0()
+                                            .bg(proto_bg)
+                                            .text_xs()
+                                            .text_color(proto_fg)
+                                            .child(host.protocol.label()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("host-card-pin", idx))
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .text_sm()
+                                    .text_color(if pinned {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .hover(|s| s.bg(palette.hover).text_color(palette.accent))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_host_pin(host_id, cx);
+                                    }))
+                                    .child(if pinned { "★" } else { "☆" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(SharedString::from("Menlo"))
+                            .text_color(palette.text_muted)
+                            .overflow_hidden()
+                            .child(addr),
+                    )
+                    .when(
+                        !host.tags.is_empty() || !host.extra_config.login_scripts.is_empty(),
+                        |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .when(!host.extra_config.login_scripts.is_empty(), |el| {
                                         el.child(
                                             div()
-                                                .id(("host-sftp", idx))
-                                                .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(5.0))
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
                                                 .bg(palette.bg)
                                                 .border_1()
                                                 .border_color(palette.border)
                                                 .text_xs()
-                                                .text_color(palette.text)
-                                                .hover(|s| s.bg(palette.hover))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_sftp_tab(
-                                                        Some(host_for_sftp.clone()),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("SFTP"),
+                                                .text_color(palette.text_muted)
+                                                .child(format!(
+                                                    "scripts: {}",
+                                                    host.extra_config.login_scripts.len()
+                                                )),
                                         )
                                     })
-                                    .child(
+                                    .children(host.tags.iter().map(|t| {
                                         div()
-                                            .id(("host-delete", idx))
-                                            .px(px(8.0))
-                                            .py(px(5.0))
-                                            .rounded(px(5.0))
-                                            .bg(palette.danger_soft)
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(palette.bg)
+                                            .border_1()
+                                            .border_color(palette.border)
                                             .text_xs()
-                                            .text_color(palette.danger)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = this.vault.delete_host(&host_id);
-                                                this.reload_vault_data();
-                                                cx.notify();
-                                            }))
-                                            .child("Delete"),
-                                    ),
+                                            .text_color(palette.text_muted)
+                                            .child(t.clone())
+                                    })),
                             )
+                        },
+                    ),
+            )
+            // Compact action buttons
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .child(
+                        div()
+                            .id(("host-card-connect", idx))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(palette.accent)
+                            .text_xs()
+                            .text_color(palette.accent_fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.connect_host(host_conn.clone(), cx);
+                            }))
+                            .child("Connect"),
+                    )
+                    .when(is_ssh, |el| {
+                        el.child(
+                            div()
+                                .id(("host-card-sftp", idx))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(palette.bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_xs()
+                                .text_color(palette.text)
+                                .hover(|s| s.bg(palette.hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_sftp_tab(Some(host_sftp.clone()), cx);
+                                }))
+                                .child("SFTP"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("host-card-edit", idx))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(palette.bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_xs()
+                            .text_color(palette.text)
+                            .hover(|s| s.bg(palette.hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_edit_host_drawer(&host_edit, window, cx);
+                            }))
+                            .child("Edit"),
+                    )
+                    .child(
+                        div()
+                            .id(("host-card-dup", idx))
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(palette.bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_duplicate_host_drawer(&host_dup, window, cx);
+                            }))
+                            .child("Dup"),
+                    )
+                    .child(
+                        div()
+                            .id(("host-card-delete", idx))
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(palette.danger_soft)
+                            .text_xs()
+                            .text_color(palette.danger)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.request_confirm_delete(
+                                    ConfirmDeleteTarget::Host {
+                                        id: host_id,
+                                        label: host_label.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("Delete"),
+                    ),
+            )
+    }
+
+    fn render_host_list_row(
+        &self,
+        idx: usize,
+        host: &Host,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let host_dbl = host.clone();
+        let host_conn = host.clone();
+        let host_sftp = host.clone();
+        let host_edit = host.clone();
+        let host_dup = host.clone();
+        let host_id = host.id;
+        let host_label = host.label.clone();
+        let is_ssh = host.protocol == Protocol::Ssh;
+        let is_connected = is_ssh && self.ssh_pool.is_connected(host.id);
+        let pinned = host.extra_config.pinned;
+        let (proto_fg, proto_bg) = protocol_colors(host.protocol, palette);
+        let addr = Self::format_host_address(host);
+
+        div()
+            .id(("host-row", idx))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px(px(12.0))
+            .py(px(9.0))
+            .gap(px(10.0))
+            .rounded(px(7.0))
+            .bg(palette.surface)
+            .border_1()
+            .border_color(palette.border)
+            .hover(|s| s.border_color(palette.accent))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.connect_host(host_dbl.clone(), cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(if is_connected {
+                                palette.success
+                            } else {
+                                palette.text_muted
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .flex_shrink_0()
+                            .bg(proto_bg)
+                            .text_xs()
+                            .text_color(proto_fg)
+                            .child(host.protocol.label()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.text)
+                            .flex_shrink_0()
+                            .child(host.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(SharedString::from("Menlo"))
+                            .text_color(palette.text_muted)
+                            .overflow_hidden()
+                            .child(addr),
+                    )
+                    .children(host.tags.iter().map(|t| {
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .flex_shrink_0()
+                            .bg(palette.bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(t.clone())
                     })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .id(("host-row-pin", idx))
+                            .px(px(5.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .text_sm()
+                            .text_color(if pinned {
+                                palette.accent
+                            } else {
+                                palette.text_muted
+                            })
+                            .hover(|s| s.bg(palette.hover).text_color(palette.accent))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_host_pin(host_id, cx);
+                            }))
+                            .child(if pinned { "★" } else { "☆" }),
+                    )
+                    .child(
+                        div()
+                            .id(("host-row-connect", idx))
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(palette.accent)
+                            .text_xs()
+                            .text_color(palette.accent_fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.connect_host(host_conn.clone(), cx);
+                            }))
+                            .child("Connect"),
+                    )
+                    .when(is_ssh, |el| {
+                        el.child(
+                            div()
+                                .id(("host-row-sftp", idx))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(palette.bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_xs()
+                                .text_color(palette.text)
+                                .hover(|s| s.bg(palette.hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_sftp_tab(Some(host_sftp.clone()), cx);
+                                }))
+                                .child("SFTP"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("host-row-edit", idx))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(palette.bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_xs()
+                            .text_color(palette.text)
+                            .hover(|s| s.bg(palette.hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_edit_host_drawer(&host_edit, window, cx);
+                            }))
+                            .child("Edit"),
+                    )
+                    .child(
+                        div()
+                            .id(("host-row-dup", idx))
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(palette.bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_duplicate_host_drawer(&host_dup, window, cx);
+                            }))
+                            .child("Dup"),
+                    )
+                    .child(
+                        div()
+                            .id(("host-row-delete", idx))
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded(px(5.0))
+                            .bg(palette.danger_soft)
+                            .text_xs()
+                            .text_color(palette.danger)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.request_confirm_delete(
+                                    ConfirmDeleteTarget::Host {
+                                        id: host_id,
+                                        label: host_label.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("Delete"),
+                    ),
             )
     }
 
@@ -1976,7 +2011,7 @@ impl AppShell {
                             .rounded(px(6.0))
                             .bg(palette.accent)
                             .text_xs()
-                            .text_color(gpui::rgb(0xffffff))
+                            .text_color(palette.accent_fg)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_sftp_tab(None, cx);
@@ -2044,7 +2079,7 @@ impl AppShell {
                                     .rounded(px(5.0))
                                     .bg(palette.accent)
                                     .text_xs()
-                                    .text_color(gpui::rgb(0xffffff))
+                                    .text_color(palette.accent_fg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_sftp_tab(Some(host.clone()), cx);
@@ -2079,27 +2114,29 @@ impl AppShell {
                 match self.vault.save_ssh_key(&meta, &priv_pem, None) {
                     Ok(()) => {
                         self.reload_vault_data();
-                        self.set_banner(format!("Generated and saved Ed25519 key '{name}'."), false);
+                        self.show_toast(
+                            format!("Generated and saved Ed25519 key '{name}'."),
+                            false,
+                            cx,
+                        );
                     }
                     Err(err) => {
-                        self.set_banner(format!("Failed to save key: {err}"), true);
+                        self.show_toast(format!("Failed to save key: {err}"), true, cx);
                     }
                 }
             }
             Err(err) => {
-                self.set_banner(format!("Key generation failed: {err}"), true);
+                self.show_toast(format!("Key generation failed: {err}"), true, cx);
             }
         }
-        cx.notify();
     }
 
-    fn import_pem_key(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn import_pem_key(&mut self, cx: &mut Context<Self>) {
         let name = self.key_name_input.read(cx).value().trim().to_string();
         let pem = self.key_pem_input.read(cx).value().trim().to_string();
         let pass = self.key_passphrase_input.read(cx).value().to_string();
         if name.is_empty() || pem.is_empty() {
-            self.set_banner("Key name and PEM private key are required.", true);
-            cx.notify();
+            self.show_toast("Key name and PEM private key are required.", true, cx);
             return;
         }
         let pass_opt = if pass.is_empty() {
@@ -2110,8 +2147,7 @@ impl AppShell {
         let fingerprint = match compute_private_key_fingerprint(&pem, pass_opt) {
             Ok(fp) => fp,
             Err(err) => {
-                self.set_banner(format!("Invalid private key: {err}"), true);
-                cx.notify();
+                self.show_toast(format!("Invalid private key: {err}"), true, cx);
                 return;
             }
         };
@@ -2131,15 +2167,14 @@ impl AppShell {
                 self.key_name_input.update(cx, |i, cx| i.clear(cx));
                 self.key_pem_input.update(cx, |i, cx| i.clear(cx));
                 self.key_passphrase_input.update(cx, |i, cx| i.clear(cx));
-                self.show_import_key = false;
+                self.active_drawer = ActiveDrawer::None;
                 self.reload_vault_data();
-                self.set_banner(format!("Imported SSH key '{name}'."), false);
+                self.show_toast(format!("Imported SSH key '{name}'."), false, cx);
             }
             Err(err) => {
-                self.set_banner(format!("Failed to save key: {err}"), true);
+                self.show_toast(format!("Failed to save key: {err}"), true, cx);
             }
         }
-        cx.notify();
     }
 
     fn render_keychain_section(
@@ -2176,7 +2211,7 @@ impl AppShell {
                                     .rounded(px(6.0))
                                     .bg(palette.accent)
                                     .text_xs()
-                                    .text_color(gpui::rgb(0xffffff))
+                                    .text_color(palette.accent_fg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.generate_ed25519_key(cx);
@@ -2196,52 +2231,13 @@ impl AppShell {
                                     .text_color(palette.text)
                                     .hover(|s| s.bg(palette.hover))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_import_key = !this.show_import_key;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_import_key_drawer(window, cx);
                                     }))
                                     .child("+ Import PEM Key"),
                             ),
                     ),
             )
-            .when(self.show_import_key, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .p(px(14.0))
-                        .gap(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(self.key_name_input.clone())
-                        .child(self.key_pem_input.clone())
-                        .child(self.key_passphrase_input.clone())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .id("save-import-key")
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(5.0))
-                                        .bg(palette.accent)
-                                        .text_xs()
-                                        .text_color(gpui::rgb(0xffffff))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.import_pem_key(cx);
-                                        }))
-                                        .child("Save Key"),
-                                ),
-                        ),
-                )
-            })
             .child(
                 div()
                     .flex()
@@ -2261,7 +2257,10 @@ impl AppShell {
                         )
                     })
                     .children(self.ssh_keys.iter().enumerate().map(|(idx, key)| {
-                        let key_id = key.id.to_string();
+                        let key_id = key.id;
+                        let key_name = key.name.clone();
+                        let pub_key = key.public_key.clone();
+                        let has_pub = !pub_key.trim().is_empty();
                         div()
                             .flex()
                             .flex_row()
@@ -2309,20 +2308,59 @@ impl AppShell {
                             )
                             .child(
                                 div()
-                                    .id(("delete-ssh-key", idx))
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.danger_soft)
-                                    .text_xs()
-                                    .text_color(palette.danger)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.vault.delete_ssh_key(&key_id);
-                                        this.reload_vault_data();
-                                        cx.notify();
-                                    }))
-                                    .child("Delete"),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when(has_pub, |el| {
+                                        el.child(
+                                            div()
+                                                .id(("copy-ssh-pub", idx))
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.bg)
+                                                .border_1()
+                                                .border_color(palette.border)
+                                                .text_xs()
+                                                .text_color(palette.text)
+                                                .hover(|s| s.bg(palette.hover))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(pub_key.clone()),
+                                                    );
+                                                    this.show_toast(
+                                                        "Public key copied to clipboard.",
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("Copy .pub"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("delete-ssh-key", idx))
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
+                                            .bg(palette.danger_soft)
+                                            .text_xs()
+                                            .text_color(palette.danger)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.request_confirm_delete(
+                                                    ConfirmDeleteTarget::SshKey {
+                                                        id: key_id,
+                                                        name: key_name.clone(),
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Delete"),
+                                    ),
                             )
                     })),
             )
@@ -2332,7 +2370,11 @@ impl AppShell {
     // 4. Port Forwarding Section
     // -------------------------------------------------------------------------
 
-    fn save_port_forward(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_port_forward(&mut self, cx: &mut Context<Self>) {
+        let editing_id = match self.active_drawer {
+            ActiveDrawer::PortForwardForm { editing_id } => editing_id,
+            _ => None,
+        };
         let label = self.pf_label_input.read(cx).value().trim().to_string();
         let bind_address = self.pf_bind_addr_input.read(cx).value().trim().to_string();
         let bind_port = self
@@ -2343,13 +2385,11 @@ impl AppShell {
             .parse::<u16>()
             .ok();
         let Some(host_id) = self.pf_host_id else {
-            self.set_banner("Please select an SSH host for the port forward.", true);
-            cx.notify();
+            self.show_toast("Please select an SSH host for the port forward.", true, cx);
             return;
         };
         let Some(bind_port) = bind_port else {
-            self.set_banner("Bind port must be a valid port number (1-65535).", true);
-            cx.notify();
+            self.show_toast("Bind port must be a valid port number (1-65535).", true, cx);
             return;
         };
         let (target_host, target_port) = if self.pf_type == ForwardType::Dynamic {
@@ -2364,16 +2404,17 @@ impl AppShell {
                 .parse::<u16>()
                 .ok();
             if th.is_empty() || tp.is_none() {
-                self.set_banner("Target host and target port are required for -L/-R.", true);
-                cx.notify();
+                self.show_toast("Target host and target port are required for -L/-R.", true, cx);
                 return;
             }
             (Some(th), tp)
         };
 
+        let existing =
+            editing_id.and_then(|id| self.port_forwards.iter().find(|r| r.id == id).cloned());
         let now = Utc::now().timestamp();
         let rule = PortForwardRule {
-            id: Uuid::now_v7(),
+            id: editing_id.unwrap_or_else(Uuid::now_v7),
             label: if label.is_empty() {
                 format!("{} :{}", self.pf_type.label(), bind_port)
             } else {
@@ -2389,8 +2430,8 @@ impl AppShell {
             bind_port,
             target_host,
             target_port,
-            auto_start: false,
-            created_at: now,
+            auto_start: existing.as_ref().map(|r| r.auto_start).unwrap_or(false),
+            created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
             updated_at: now,
         };
 
@@ -2399,27 +2440,29 @@ impl AppShell {
                 self.pf_label_input.update(cx, |i, cx| i.clear(cx));
                 self.pf_bind_port_input.update(cx, |i, cx| i.clear(cx));
                 self.pf_target_port_input.update(cx, |i, cx| i.clear(cx));
-                self.show_add_pf = false;
+                self.active_drawer = ActiveDrawer::None;
                 self.reload_vault_data();
-                self.set_banner("Saved port forwarding rule.", false);
+                let verb = if editing_id.is_some() {
+                    "Updated"
+                } else {
+                    "Saved"
+                };
+                self.show_toast(format!("{verb} port forwarding rule."), false, cx);
             }
-            Err(err) => self.set_banner(format!("Failed to save rule: {err}"), true),
+            Err(err) => self.show_toast(format!("Failed to save rule: {err}"), true, cx),
         }
-        cx.notify();
     }
 
     fn start_port_forward(&mut self, rule: PortForwardRule, cx: &mut Context<Self>) {
         let Some(host) = self.hosts.iter().find(|h| h.id == rule.host_id).cloned() else {
-            self.set_banner("Target SSH host for tunnel not found.", true);
-            cx.notify();
+            self.show_toast("Target SSH host for tunnel not found.", true, cx);
             return;
         };
         let cfg = match build_ssh_config_for_host(&host, &self.vault, self.host_key_verifier.clone())
         {
             Ok(c) => c,
             Err(err) => {
-                self.set_banner(err, true);
-                cx.notify();
+                self.show_toast(err, true, cx);
                 return;
             }
         };
@@ -2429,8 +2472,7 @@ impl AppShell {
         let host_id = host.id;
         let rule_id = rule.id;
         let label = rule.label.clone();
-        self.set_banner(format!("Starting tunnel '{label}'..."), false);
-        cx.notify();
+        self.show_toast(format!("Starting tunnel '{label}'..."), false, cx);
 
         let (tx, rx) = flume::bounded(1);
         self.tokio_rt.spawn(async move {
@@ -2454,18 +2496,17 @@ impl AppShell {
                     match res {
                         Ok(conn) => {
                             shell.tunnel_ssh_conns.insert(rule_id, conn);
-                            shell.set_banner(format!("Tunnel '{label}' is active."), false);
+                            shell.show_toast(format!("Tunnel '{label}' is active."), false, cx);
                         }
-                        Err(err) => shell.set_banner(err, true),
+                        Err(err) => shell.show_toast(err, true, cx),
                     }
-                    cx.notify();
                 });
             }
         })
         .detach();
     }
 
-    fn stop_port_forward(&mut self, rule_id: Uuid, cx: &mut Context<Self>) {
+    pub(crate) fn stop_port_forward(&mut self, rule_id: Uuid, cx: &mut Context<Self>) {
         let _ = self.forward_manager.stop(rule_id);
         self.tunnel_ssh_conns.remove(&rule_id);
         cx.notify();
@@ -2476,13 +2517,6 @@ impl AppShell {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let ssh_hosts: Vec<Host> = self
-            .hosts
-            .iter()
-            .filter(|h| h.protocol == Protocol::Ssh)
-            .cloned()
-            .collect();
-
         div()
             .id("port-fwd-scroll")
             .flex()
@@ -2512,151 +2546,14 @@ impl AppShell {
                             .rounded(px(6.0))
                             .bg(palette.accent)
                             .text_xs()
-                            .text_color(gpui::rgb(0xffffff))
+                            .text_color(palette.accent_fg)
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_add_pf = !this.show_add_pf;
-                                if this.pf_host_id.is_none() {
-                                    this.pf_host_id = this
-                                        .hosts
-                                        .iter()
-                                        .find(|h| h.protocol == Protocol::Ssh)
-                                        .map(|h| h.id);
-                                }
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_add_pf_drawer(window, cx);
                             }))
                             .child("+ Add Rule"),
                     ),
             )
-            .when(self.show_add_pf, |el| {
-                let types = [ForwardType::Local, ForwardType::Remote, ForwardType::Dynamic];
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .p(px(14.0))
-                        .gap(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(6.0))
-                                .children(types.into_iter().enumerate().map(|(i, ft)| {
-                                    let active = self.pf_type == ft;
-                                    div()
-                                        .id(("pf-type", i))
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .text_xs()
-                                        .bg(if active {
-                                            palette.accent
-                                        } else {
-                                            palette.bg
-                                        })
-                                        .text_color(if active {
-                                            gpui::rgb(0xffffff).into()
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pf_type = ft;
-                                            cx.notify();
-                                        }))
-                                        .child(ft.label())
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child("SSH Host:"),
-                                )
-                                .children(ssh_hosts.iter().enumerate().map(|(idx, h)| {
-                                    let hid = h.id;
-                                    let active = self.pf_host_id == Some(hid);
-                                    div()
-                                        .id(("pf-host-pick", idx))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(4.0))
-                                        .text_xs()
-                                        .bg(if active {
-                                            palette.accent_soft
-                                        } else {
-                                            palette.bg
-                                        })
-                                        .text_color(if active {
-                                            palette.accent
-                                        } else {
-                                            palette.text
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pf_host_id = Some(hid);
-                                            cx.notify();
-                                        }))
-                                        .child(h.label.clone())
-                                })),
-                        )
-                        .child(self.pf_label_input.clone())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(8.0))
-                                .child(div().flex_1().child(self.pf_bind_addr_input.clone()))
-                                .child(div().w(px(150.0)).child(self.pf_bind_port_input.clone())),
-                        )
-                        .when(self.pf_type != ForwardType::Dynamic, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(8.0))
-                                    .child(div().flex_1().child(self.pf_target_host_input.clone()))
-                                    .child(
-                                        div()
-                                            .w(px(150.0))
-                                            .child(self.pf_target_port_input.clone()),
-                                    ),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .id("save-pf-rule")
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(5.0))
-                                        .bg(palette.accent)
-                                        .text_xs()
-                                        .text_color(gpui::rgb(0xffffff))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_port_forward(cx);
-                                        }))
-                                        .child("Save Rule"),
-                                ),
-                        ),
-                )
-            })
             .child(
                 div()
                     .flex()
@@ -2693,8 +2590,9 @@ impl AppShell {
                             _ => ("Stopped".to_string(), palette.text_muted),
                         };
                         let rule_clone = rule.clone();
+                        let rule_for_edit = rule.clone();
                         let rule_id = rule.id;
-                        let rule_id_str = rule.id.to_string();
+                        let rule_label = rule.label.clone();
                         let spec = match rule.forward_type {
                             ForwardType::Dynamic => {
                                 format!("SOCKS5 {}:{}", rule.bind_address, rule.bind_port)
@@ -2793,6 +2691,24 @@ impl AppShell {
                                     )
                                     .child(
                                         div()
+                                            .id(("pf-edit", idx))
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
+                                            .bg(palette.bg)
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .text_xs()
+                                            .text_color(palette.text)
+                                            .hover(|s| s.bg(palette.hover))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_edit_pf_drawer(&rule_for_edit, window, cx);
+                                            }))
+                                            .child("Edit"),
+                                    )
+                                    .child(
+                                        div()
                                             .id(("pf-delete", idx))
                                             .px(px(8.0))
                                             .py(px(5.0))
@@ -2801,11 +2717,15 @@ impl AppShell {
                                             .text_xs()
                                             .text_color(palette.danger)
                                             .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.stop_port_forward(rule_id, cx);
-                                                let _ = this.vault.delete_port_forward(&rule_id_str);
-                                                this.reload_vault_data();
-                                                cx.notify();
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.request_confirm_delete(
+                                                    ConfirmDeleteTarget::PortForward {
+                                                        id: rule_id,
+                                                        label: rule_label.clone(),
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
                                             }))
                                             .child("Delete"),
                                     ),
@@ -2818,7 +2738,11 @@ impl AppShell {
     // 5. Snippets Section
     // -------------------------------------------------------------------------
 
-    fn save_snippet(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_snippet(&mut self, cx: &mut Context<Self>) {
+        let editing_id = match self.active_drawer {
+            ActiveDrawer::SnippetForm { editing_id } => editing_id,
+            _ => None,
+        };
         let name = self.snippet_name_input.read(cx).value().trim().to_string();
         let category = self
             .snippet_category_input
@@ -2829,13 +2753,14 @@ impl AppShell {
         let script = self.snippet_script_input.read(cx).value().to_string();
 
         if name.is_empty() || script.trim().is_empty() {
-            self.set_banner("Snippet name and script are required.", true);
-            cx.notify();
+            self.show_toast("Snippet name and script are required.", true, cx);
             return;
         }
+        let existing =
+            editing_id.and_then(|id| self.snippets.iter().find(|s| s.id == id).cloned());
         let now = Utc::now().timestamp();
         let snippet = Snippet {
-            id: Uuid::now_v7(),
+            id: editing_id.unwrap_or_else(Uuid::now_v7),
             name: name.clone(),
             category: if category.is_empty() {
                 None
@@ -2843,8 +2768,8 @@ impl AppShell {
                 Some(category)
             },
             script,
-            description: None,
-            created_at: now,
+            description: existing.as_ref().and_then(|s| s.description.clone()),
+            created_at: existing.as_ref().map(|s| s.created_at).unwrap_or(now),
             updated_at: now,
         };
         match self.vault.upsert_snippet(&snippet) {
@@ -2852,13 +2777,17 @@ impl AppShell {
                 self.snippet_name_input.update(cx, |i, cx| i.clear(cx));
                 self.snippet_category_input.update(cx, |i, cx| i.clear(cx));
                 self.snippet_script_input.update(cx, |i, cx| i.clear(cx));
-                self.show_add_snippet = false;
+                self.active_drawer = ActiveDrawer::None;
                 self.reload_vault_data();
-                self.set_banner(format!("Saved snippet '{name}'."), false);
+                let verb = if editing_id.is_some() {
+                    "Updated"
+                } else {
+                    "Saved"
+                };
+                self.show_toast(format!("{verb} snippet '{name}'."), false, cx);
             }
-            Err(err) => self.set_banner(format!("Failed to save snippet: {err}"), true),
+            Err(err) => self.show_toast(format!("Failed to save snippet: {err}"), true, cx),
         }
-        cx.notify();
     }
 
     pub(crate) fn start_snippet_var_prompt(&mut self, snippet: Snippet, cx: &mut Context<Self>) {
@@ -2877,7 +2806,7 @@ impl AppShell {
         cx.notify();
     }
 
-    fn execute_running_snippet(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn execute_running_snippet(&mut self, cx: &mut Context<Self>) {
         let Some(snippet) = self.running_snippet.take() else {
             return;
         };
@@ -2918,63 +2847,15 @@ impl AppShell {
                             .rounded(px(6.0))
                             .bg(palette.accent)
                             .text_xs()
-                            .text_color(gpui::rgb(0xffffff))
+                            .text_color(palette.accent_fg)
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_add_snippet = !this.show_add_snippet;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_add_snippet_drawer(window, cx);
                             }))
                             .child("+ Add Snippet"),
                     ),
             )
-            .when(self.show_add_snippet, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .p(px(14.0))
-                        .gap(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(8.0))
-                                .child(div().flex_1().child(self.snippet_name_input.clone()))
-                                .child(
-                                    div()
-                                        .w(px(180.0))
-                                        .child(self.snippet_category_input.clone()),
-                                ),
-                        )
-                        .child(self.snippet_script_input.clone())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .id("save-snippet")
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(5.0))
-                                        .bg(palette.accent)
-                                        .text_xs()
-                                        .text_color(gpui::rgb(0xffffff))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_snippet(cx);
-                                        }))
-                                        .child("Save Snippet"),
-                                ),
-                        ),
-                )
-            })
-            // Inline variable input panel when running a parameterized snippet
+            // Inline variable input panel when running a parameterized snippet from Vault view
             .when_some(self.running_snippet.clone(), |el, snip| {
                 el.child(
                     div()
@@ -3038,7 +2919,7 @@ impl AppShell {
                                         .rounded(px(5.0))
                                         .bg(palette.accent)
                                         .text_xs()
-                                        .text_color(gpui::rgb(0xffffff))
+                                        .text_color(palette.accent_fg)
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.execute_running_snippet(cx);
@@ -3068,7 +2949,9 @@ impl AppShell {
                     })
                     .children(self.snippets.iter().enumerate().map(|(idx, snip)| {
                         let snip_run = snip.clone();
-                        let snip_id = snip.id.to_string();
+                        let snip_edit = snip.clone();
+                        let snip_id = snip.id;
+                        let snip_name = snip.name.clone();
                         div()
                             .flex()
                             .flex_row()
@@ -3129,7 +3012,7 @@ impl AppShell {
                                             .rounded(px(5.0))
                                             .bg(palette.accent)
                                             .text_xs()
-                                            .text_color(gpui::rgb(0xffffff))
+                                            .text_color(palette.accent_fg)
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let vars = snip_run.extract_variables();
@@ -3149,6 +3032,26 @@ impl AppShell {
                                     )
                                     .child(
                                         div()
+                                            .id(("edit-snippet", idx))
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
+                                            .bg(palette.bg)
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .text_xs()
+                                            .text_color(palette.text)
+                                            .hover(|s| s.bg(palette.hover))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_edit_snippet_drawer(
+                                                    &snip_edit, window, cx,
+                                                );
+                                            }))
+                                            .child("Edit"),
+                                    )
+                                    .child(
+                                        div()
                                             .id(("delete-snippet", idx))
                                             .px(px(8.0))
                                             .py(px(5.0))
@@ -3157,10 +3060,15 @@ impl AppShell {
                                             .text_xs()
                                             .text_color(palette.danger)
                                             .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = this.vault.delete_snippet(&snip_id);
-                                                this.reload_vault_data();
-                                                cx.notify();
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.request_confirm_delete(
+                                                    ConfirmDeleteTarget::Snippet {
+                                                        id: snip_id,
+                                                        name: snip_name.clone(),
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
                                             }))
                                             .child("Delete"),
                                     ),
@@ -3212,7 +3120,8 @@ impl AppShell {
                         )
                     })
                     .children(self.known_hosts.iter().enumerate().map(|(idx, kh)| {
-                        let kh_id = kh.id.to_string();
+                        let kh_id = kh.id;
+                        let kh_label = format!("{}:{}", kh.hostname, kh.port);
                         div()
                             .flex()
                             .flex_row()
@@ -3238,7 +3147,7 @@ impl AppShell {
                                                 div()
                                                     .text_sm()
                                                     .text_color(palette.text)
-                                                    .child(format!("{}:{}", kh.hostname, kh.port)),
+                                                    .child(kh_label.clone()),
                                             )
                                             .child(
                                                 div()
@@ -3268,12 +3177,17 @@ impl AppShell {
                                     .text_xs()
                                     .text_color(palette.danger)
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.vault.delete_known_host(&kh_id);
-                                        this.reload_vault_data();
-                                        cx.notify();
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.request_confirm_delete(
+                                            ConfirmDeleteTarget::KnownHost {
+                                                id: kh_id,
+                                                label: kh_label.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
                                     }))
-                                    .child("Revoke"),
+                                    .child("Remove"),
                             )
                     })),
             )
@@ -3287,27 +3201,24 @@ impl AppShell {
         let path_str = self.backup_path_input.read(cx).value().trim().to_string();
         let pw = self.backup_password_input.read(cx).value().to_string();
         if path_str.is_empty() || pw.is_empty() {
-            self.set_banner("Backup file path and encryption password are required.", true);
-            cx.notify();
+            self.show_toast("Backup file path and encryption password are required.", true, cx);
             return;
         }
         let path = PathBuf::from(&path_str);
         match self.vault.export_backup(&path, &pw) {
             Ok(()) => {
                 self.backup_password_input.update(cx, |i, cx| i.clear(cx));
-                self.set_banner(format!("Exported encrypted backup to {path_str}."), false);
+                self.show_toast(format!("Exported encrypted backup to {path_str}."), false, cx);
             }
-            Err(err) => self.set_banner(format!("Export failed: {err}"), true),
+            Err(err) => self.show_toast(format!("Export failed: {err}"), true, cx),
         }
-        cx.notify();
     }
 
     fn import_vault_backup(&mut self, cx: &mut Context<Self>) {
         let path_str = self.backup_path_input.read(cx).value().trim().to_string();
         let pw = self.backup_password_input.read(cx).value().to_string();
         if path_str.is_empty() || pw.is_empty() {
-            self.set_banner("Backup file path and encryption password are required.", true);
-            cx.notify();
+            self.show_toast("Backup file path and encryption password are required.", true, cx);
             return;
         }
         let path = PathBuf::from(&path_str);
@@ -3315,19 +3226,21 @@ impl AppShell {
             Ok(()) => {
                 self.backup_password_input.update(cx, |i, cx| i.clear(cx));
                 self.reload_vault_data();
-                self.set_banner(format!("Imported encrypted backup from {path_str}."), false);
+                self.show_toast(
+                    format!("Imported encrypted backup from {path_str}."),
+                    false,
+                    cx,
+                );
             }
-            Err(err) => self.set_banner(format!("Import failed: {err}"), true),
+            Err(err) => self.show_toast(format!("Import failed: {err}"), true, cx),
         }
-        cx.notify();
     }
 
     fn add_highlight_rule(&mut self, cx: &mut Context<Self>) {
         let name = self.hl_name_input.read(cx).value().trim().to_string();
         let pattern = self.hl_pattern_input.read(cx).value().trim().to_string();
         if name.is_empty() || pattern.is_empty() {
-            self.set_banner("Highlight rule name and regex pattern are required.", true);
-            cx.notify();
+            self.show_toast("Highlight rule name and regex pattern are required.", true, cx);
             return;
         }
         let rule = HighlightRule {
@@ -3340,8 +3253,7 @@ impl AppShell {
             enabled: true,
         };
         if CompiledHighlightRule::compile_all(vec![rule.clone()]).is_empty() {
-            self.set_banner("Invalid regex pattern in highlight rule.", true);
-            cx.notify();
+            self.show_toast("Invalid regex pattern in highlight rule.", true, cx);
             return;
         }
         let mut rules = self.highlight_rules.clone();
@@ -3439,6 +3351,76 @@ impl AppShell {
                                 div()
                                     .text_xs()
                                     .text_color(palette.text_muted)
+                                    .child("Accent Color"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .children(AccentColor::ALL.into_iter().enumerate().map(
+                                        |(idx, accent)| {
+                                            let active = self.theme.accent() == accent;
+                                            let preview = ThemePalette::for_mode_and_accent(
+                                                self.theme_mode,
+                                                accent,
+                                            )
+                                            .accent;
+                                            div()
+                                                .id(("accent-color-pick", idx))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(5.0))
+                                                .border_1()
+                                                .border_color(if active {
+                                                    palette.accent
+                                                } else {
+                                                    palette.border
+                                                })
+                                                .bg(if active {
+                                                    palette.accent_soft
+                                                } else {
+                                                    palette.bg
+                                                })
+                                                .text_xs()
+                                                .text_color(if active {
+                                                    palette.accent
+                                                } else {
+                                                    palette.text
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.theme.set_accent(accent);
+                                                    let mut p = this.terminal_prefs.clone();
+                                                    p.accent_color = accent;
+                                                    this.apply_terminal_prefs(p, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .w(px(10.0))
+                                                        .h(px(10.0))
+                                                        .rounded_full()
+                                                        .bg(preview),
+                                                )
+                                                .child(accent.label())
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
                                     .child("Terminal Color Scheme (updates open terminals live)"),
                             )
                             .child(
@@ -3462,7 +3444,7 @@ impl AppShell {
                                                     palette.bg
                                                 })
                                                 .text_color(if active {
-                                                    gpui::rgb(0xffffff).into()
+                                                    palette.accent_fg
                                                 } else {
                                                     palette.text
                                                 })
@@ -3668,7 +3650,7 @@ impl AppShell {
                                                     palette.bg
                                                 })
                                                 .text_color(if active {
-                                                    gpui::rgb(0xffffff).into()
+                                                    palette.accent_fg
                                                 } else {
                                                     palette.text
                                                 })
@@ -3953,7 +3935,7 @@ impl AppShell {
                                             .rounded(px(5.0))
                                             .bg(palette.accent)
                                             .text_xs()
-                                            .text_color(gpui::rgb(0xffffff))
+                                            .text_color(palette.accent_fg)
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.add_highlight_rule(cx);
@@ -3963,6 +3945,171 @@ impl AppShell {
                             ),
                     ),
             )
+            // Updates card
+            .child({
+                let (status_text, status_color, has_update, is_busy) = match &self.update_status {
+                    UpdateUiState::Idle => (
+                        "Not checked yet".to_string(),
+                        palette.text_muted,
+                        false,
+                        false,
+                    ),
+                    UpdateUiState::Checking => (
+                        "Checking...".to_string(),
+                        palette.accent,
+                        false,
+                        true,
+                    ),
+                    UpdateUiState::UpToDate => (
+                        "Up to date".to_string(),
+                        palette.success,
+                        false,
+                        false,
+                    ),
+                    UpdateUiState::Available(info) => (
+                        format!("Update v{} available", info.version),
+                        palette.accent,
+                        true,
+                        false,
+                    ),
+                    UpdateUiState::Installing { release, stage } => (
+                        format!("Installing v{}: {stage}", release.version),
+                        palette.accent,
+                        true,
+                        true,
+                    ),
+                    UpdateUiState::Error(err) => (
+                        format!("Error: {err}"),
+                        palette.danger,
+                        false,
+                        false,
+                    ),
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .p(px(16.0))
+                    .gap(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(div().text_sm().text_color(palette.text).child("Updates"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text)
+                                    .child(format!("SunTerm v{}", updater::current_version())),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(status_color)
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("pref-auto-check-updates")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(if prefs.auto_check_updates {
+                                palette.accent
+                            } else {
+                                palette.border
+                            })
+                            .bg(if prefs.auto_check_updates {
+                                palette.accent_soft
+                            } else {
+                                palette.bg
+                            })
+                            .text_xs()
+                            .text_color(if prefs.auto_check_updates {
+                                palette.accent
+                            } else {
+                                palette.text_muted
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut p = this.terminal_prefs.clone();
+                                p.auto_check_updates = !p.auto_check_updates;
+                                this.apply_terminal_prefs(p, cx);
+                            }))
+                            .child(if prefs.auto_check_updates {
+                                "☑"
+                            } else {
+                                "☐"
+                            })
+                            .child("Automatically check for updates on launch"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("settings-check-updates")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.bg)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .text_xs()
+                                    .text_color(if is_busy {
+                                        palette.text_muted
+                                    } else {
+                                        palette.text
+                                    })
+                                    .when(!is_busy, |d| {
+                                        d.hover(|s| s.bg(palette.hover))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.check_for_updates(true, cx);
+                                            }))
+                                    })
+                                    .child(if is_busy {
+                                        "Checking..."
+                                    } else {
+                                        "Check for Updates"
+                                    }),
+                            )
+                            .when(has_update, |el| {
+                                el.child(
+                                    div()
+                                        .id("settings-view-update")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(5.0))
+                                        .bg(palette.accent)
+                                        .text_xs()
+                                        .text_color(palette.accent_fg)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_modal_open = true;
+                                            cx.notify();
+                                        }))
+                                        .child("View Update"),
+                                )
+                            }),
+                    )
+            })
             // Security & Keychain card
             .child(
                 div()
@@ -3993,20 +4140,21 @@ impl AppShell {
                                     .rounded(px(5.0))
                                     .bg(palette.accent)
                                     .text_xs()
-                                    .text_color(gpui::rgb(0xffffff))
+                                    .text_color(palette.accent_fg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         match this.vault.enable_keychain_unlock() {
-                                            Ok(()) => this.set_banner(
+                                            Ok(()) => this.show_toast(
                                                 "Enabled macOS Keychain unlock.",
                                                 false,
+                                                cx,
                                             ),
-                                            Err(e) => this.set_banner(
+                                            Err(e) => this.show_toast(
                                                 format!("Failed to enable Keychain unlock: {e}"),
                                                 true,
+                                                cx,
                                             ),
                                         }
-                                        cx.notify();
                                     }))
                                     .child("Enable Keychain Unlock"),
                             )
@@ -4022,16 +4170,17 @@ impl AppShell {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         match this.vault.disable_keychain_unlock() {
-                                            Ok(()) => this.set_banner(
+                                            Ok(()) => this.show_toast(
                                                 "Removed DEK from macOS Keychain.",
                                                 false,
+                                                cx,
                                             ),
-                                            Err(e) => this.set_banner(
+                                            Err(e) => this.show_toast(
                                                 format!("Failed to disable Keychain unlock: {e}"),
                                                 true,
+                                                cx,
                                             ),
                                         }
-                                        cx.notify();
                                     }))
                                     .child("Disable Keychain Unlock"),
                             ),
@@ -4069,7 +4218,7 @@ impl AppShell {
                                     .rounded(px(5.0))
                                     .bg(palette.accent)
                                     .text_xs()
-                                    .text_color(gpui::rgb(0xffffff))
+                                    .text_color(palette.accent_fg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.export_vault_backup(cx);

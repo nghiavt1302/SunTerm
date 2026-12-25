@@ -374,6 +374,7 @@ Host *.internal
             cmd_click_url: false,
             highlight_enabled: true,
             local_editor: LocalEditor::Cursor,
+            ..Default::default()
         };
         vault.save_terminal_prefs(&prefs).unwrap();
         assert_eq!(vault.load_terminal_prefs().unwrap(), prefs);

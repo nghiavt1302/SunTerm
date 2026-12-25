@@ -674,6 +674,30 @@ impl Vault {
         get_host_password_inner(&inner.conn, dek, host_id)
     }
 
+    pub fn has_host_password(&self, host_id: &str) -> VaultResult<bool> {
+        let inner = self.lock_inner();
+        require_unlocked(&inner)?;
+        let has_pw: Option<bool> = inner
+            .conn
+            .query_row(
+                "SELECT password_enc IS NOT NULL FROM hosts WHERE id = ?1",
+                [host_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(has_pw.unwrap_or(false))
+    }
+
+    pub fn clear_host_password(&self, host_id: &str) -> VaultResult<()> {
+        let inner = self.lock_inner();
+        require_unlocked(&inner)?;
+        inner.conn.execute(
+            "UPDATE hosts SET password_enc = NULL WHERE id = ?1",
+            [host_id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_host(&self, host_id: &str) -> VaultResult<()> {
         let inner = self.lock_inner();
         require_unlocked(&inner)?;
@@ -1341,5 +1365,71 @@ mod tests {
         assert_eq!(std::fs::read(&expected).unwrap(), b"new-vault-bytes");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn host_password_has_preserve_and_clear() {
+        let path = std::env::temp_dir().join(format!("sunterm_vault_pw_{}.db", Uuid::now_v7()));
+        let vault = Vault::open(&path).unwrap();
+        vault.initialize("test-master-pw").unwrap();
+
+        let now = Utc::now().timestamp();
+        let mut host = Host {
+            id: Uuid::now_v7(),
+            group_id: None,
+            label: "db-1".into(),
+            protocol: Protocol::Ssh,
+            hostname: Some("10.0.0.5".into()),
+            port: Some(22),
+            username: Some("admin".into()),
+            auth_method: Some(AuthMethod::Password),
+            ssh_key_id: None,
+            jump_host_id: None,
+            tags: Vec::new(),
+            extra_config: HostExtraConfig::default(),
+            last_connected: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let host_id = host.id.to_string();
+
+        // Missing row -> false
+        assert!(!vault.has_host_password(&host_id).unwrap());
+
+        // Inserted without password -> false
+        vault.upsert_host(&host, None).unwrap();
+        assert!(!vault.has_host_password(&host_id).unwrap());
+
+        // Save password -> true
+        vault.upsert_host(&host, Some("s3cr3t!")).unwrap();
+        assert!(vault.has_host_password(&host_id).unwrap());
+        assert_eq!(
+            vault
+                .get_host_password(&host_id)
+                .unwrap()
+                .map(|s| s.expose_secret().to_string())
+                .as_deref(),
+            Some("s3cr3t!")
+        );
+
+        // Update host metadata with None password -> preserves existing password
+        host.label = "db-1-updated".into();
+        vault.upsert_host(&host, None).unwrap();
+        assert!(vault.has_host_password(&host_id).unwrap());
+        assert_eq!(
+            vault
+                .get_host_password(&host_id)
+                .unwrap()
+                .map(|s| s.expose_secret().to_string())
+                .as_deref(),
+            Some("s3cr3t!")
+        );
+
+        // Clear password -> false
+        vault.clear_host_password(&host_id).unwrap();
+        assert!(!vault.has_host_password(&host_id).unwrap());
+        assert!(vault.get_host_password(&host_id).unwrap().is_none());
+
+        let _ = std::fs::remove_file(&path);
     }
 }

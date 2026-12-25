@@ -122,6 +122,8 @@ pub struct HostExtraConfig {
     pub identity_file: Option<String>,
     #[serde(default)]
     pub login_scripts: Vec<LoginScriptStep>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// Saved host entry in the vault (metadata only; secrets live encrypted in vault storage).
@@ -385,6 +387,42 @@ impl LocalEditor {
     }
 }
 
+/// Selectable UI accent color presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AccentColor {
+    #[default]
+    SolarAmber,
+    OceanBlue,
+    Emerald,
+    Violet,
+}
+
+impl AccentColor {
+    pub const ALL: [Self; 4] = [
+        Self::SolarAmber,
+        Self::OceanBlue,
+        Self::Emerald,
+        Self::Violet,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SolarAmber => "Solar Amber",
+            Self::OceanBlue => "Ocean Blue",
+            Self::Emerald => "Emerald",
+            Self::Violet => "Violet",
+        }
+    }
+}
+
+/// Layout mode for displaying saved hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HostViewMode {
+    #[default]
+    Grid,
+    List,
+}
+
 /// Non-secret user preferences for terminal behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalPrefs {
@@ -398,6 +436,14 @@ pub struct TerminalPrefs {
     pub highlight_enabled: bool,
     #[serde(default)]
     pub local_editor: LocalEditor,
+    #[serde(default)]
+    pub accent_color: AccentColor,
+    #[serde(default)]
+    pub host_view_mode: HostViewMode,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for TerminalPrefs {
@@ -408,6 +454,10 @@ impl Default for TerminalPrefs {
             cmd_click_url: true,
             highlight_enabled: true,
             local_editor: LocalEditor::SystemDefault,
+            accent_color: AccentColor::default(),
+            host_view_mode: HostViewMode::default(),
+            auto_check_updates: true,
+            skipped_update_version: None,
         }
     }
 }

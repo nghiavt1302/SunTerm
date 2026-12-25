@@ -14,6 +14,7 @@ actions!(
         ToggleBroadcast,
         LockVault,
         NewSftpTab,
+        CheckForUpdates,
         Undo,
         Redo,
         Cut,
