@@ -1,0 +1,1364 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use gpui::{
+    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, Rgba, ScrollEvent, ShapedLine,
+    SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled, TextAlign, TextRun,
+    UnderlineStyle, WeakEntity, Window, canvas, div, fill, point, prelude::FluentBuilder, px, rgb,
+    size,
+};
+use tc_core::{
+    HighlightRule, SessionBackend, SessionEvent, SessionId, SessionState, TerminalPrefs,
+    default_highlight_rules,
+};
+use tracing::warn;
+
+use crate::engine::{SearchMatch, TerminalEngine, TerminalSnapshot};
+use crate::highlight::{
+    CompiledHighlightRule, HighlightMatch, UrlMatch, find_line_highlights, find_url_at_col,
+};
+use crate::input::keystroke_to_bytes;
+use crate::osc133::CommandStatus;
+use crate::theme::TerminalColorScheme;
+
+const DEFAULT_FONT_FAMILY: &str = "Menlo";
+const DEFAULT_FONT_SIZE: f32 = 13.0;
+const LINE_HEIGHT_MULTIPLIER: f32 = 1.35;
+const TERMINAL_PADDING: f32 = 8.0;
+
+enum UiUpdate {
+    Redraw,
+    StateChanged(SessionState),
+    TitleChanged(String),
+    Exited(Option<i32>),
+}
+
+#[derive(Debug, Clone)]
+struct GridMetrics {
+    origin: Point<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    cols: usize,
+    rows: usize,
+    lines: Vec<String>,
+}
+
+impl Default for GridMetrics {
+    fn default() -> Self {
+        Self {
+            origin: point(px(TERMINAL_PADDING), px(TERMINAL_PADDING)),
+            cell_width: px(DEFAULT_FONT_SIZE * 0.6),
+            line_height: px(DEFAULT_FONT_SIZE * LINE_HEIGHT_MULTIPLIER),
+            cols: 80,
+            rows: 24,
+            lines: Vec::new(),
+        }
+    }
+}
+
+impl GridMetrics {
+    fn pos_to_cell(&self, pos: Point<Pixels>) -> (usize, usize) {
+        let cell_w = f32::from(self.cell_width).max(1.0);
+        let line_h = f32::from(self.line_height).max(1.0);
+        let dx = (f32::from(pos.x) - f32::from(self.origin.x)).max(0.0);
+        let dy = (f32::from(pos.y) - f32::from(self.origin.y)).max(0.0);
+        let col = ((dx / cell_w).floor() as usize).min(self.cols);
+        let row = ((dy / line_h).floor() as usize).min(self.rows.saturating_sub(1));
+        (row, col)
+    }
+
+    fn line_text(&self, row: usize) -> Option<&str> {
+        self.lines.get(row).map(String::as_str)
+    }
+}
+
+/// Normalize `(anchor, end)` viewport coordinates so `start <= end`.
+pub fn normalize_selection(
+    anchor: (usize, usize),
+    end: (usize, usize),
+) -> ((usize, usize), (usize, usize)) {
+    if anchor <= end {
+        (anchor, end)
+    } else {
+        (end, anchor)
+    }
+}
+
+/// Extract selected text from column-aligned viewport lines using `(row, col)` coordinates.
+/// The end column is exclusive.
+pub fn extract_selected_text(
+    lines: &[String],
+    anchor: (usize, usize),
+    end: (usize, usize),
+) -> String {
+    if anchor == end || lines.is_empty() {
+        return String::new();
+    }
+    let ((start_row, start_col), (end_row, end_col)) = normalize_selection(anchor, end);
+    if start_row >= lines.len() {
+        return String::new();
+    }
+    let clamped_end_row = end_row.min(lines.len() - 1);
+
+    if start_row == clamped_end_row {
+        let line = &lines[start_row];
+        let selected: String = line
+            .chars()
+            .skip(start_col)
+            .take(end_col.saturating_sub(start_col))
+            .collect();
+        return selected.trim_end().to_string();
+    }
+
+    let mut result = Vec::with_capacity(clamped_end_row - start_row + 1);
+    for (row, line) in lines
+        .iter()
+        .enumerate()
+        .take(clamped_end_row + 1)
+        .skip(start_row)
+    {
+        if row == start_row {
+            let s: String = line.chars().skip(start_col).collect();
+            result.push(s.trim_end().to_string());
+        } else if row == clamped_end_row {
+            let s: String = line.chars().take(end_col).collect();
+            result.push(s.trim_end().to_string());
+        } else {
+            result.push(line.trim_end().to_string());
+        }
+    }
+    result.join("\n")
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')
+}
+
+fn word_bounds_at_col(line: &str, col: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = line.chars().collect();
+    if col >= chars.len() || chars[col].is_whitespace() {
+        return None;
+    }
+    let target_is_word = is_word_char(chars[col]);
+    let mut start = col;
+    while start > 0 && !chars[start - 1].is_whitespace() && is_word_char(chars[start - 1]) == target_is_word {
+        start -= 1;
+    }
+    let mut end = col + 1;
+    while end < chars.len() && !chars[end].is_whitespace() && is_word_char(chars[end]) == target_is_word {
+        end += 1;
+    }
+    Some((start, end))
+}
+
+struct BgQuad {
+    bounds: Bounds<Pixels>,
+    color: Hsla,
+}
+
+struct PrepaintRow {
+    row_index: usize,
+    shaped: ShapedLine,
+}
+
+struct TerminalPrepaint {
+    bg: Hsla,
+    line_height: Pixels,
+    origin_offset: Point<Pixels>,
+    bg_quads: Vec<BgQuad>,
+    gutter_quads: Vec<BgQuad>,
+    highlight_quads: Vec<BgQuad>,
+    selection_quads: Vec<BgQuad>,
+    cursor_quad: Option<BgQuad>,
+    rows: Vec<PrepaintRow>,
+}
+
+/// Interactive GPUI terminal emulator view backed by `alacritty_terminal` and a `SessionBackend`.
+pub struct TerminalView {
+    focus_handle: FocusHandle,
+    session_id: SessionId,
+    title: SharedString,
+    state: SessionState,
+    exit_code: Option<i32>,
+    backend: Arc<dyn SessionBackend>,
+    tokio_handle: tokio::runtime::Handle,
+    engine: TerminalEngine,
+    scheme: TerminalColorScheme,
+    font_size: f32,
+    prefs: TerminalPrefs,
+    highlight_rules: Vec<CompiledHighlightRule>,
+    selection_anchor: Option<(usize, usize)>,
+    selection_end: Option<(usize, usize)>,
+    selecting: bool,
+    grid_metrics: Arc<Mutex<GridMetrics>>,
+    hovered_url: Option<(usize, UrlMatch)>,
+    copied_notice: bool,
+    _copied_task: Option<gpui::Task<()>>,
+    search_open: bool,
+    search_query: String,
+    search_matches: Vec<SearchMatch>,
+    active_match_idx: usize,
+    _event_task: gpui::Task<()>,
+}
+
+impl TerminalView {
+    pub fn new(
+        title: impl Into<SharedString>,
+        backend: Arc<dyn SessionBackend>,
+        tokio_handle: tokio::runtime::Handle,
+        scheme: TerminalColorScheme,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let session_id = backend.session_id();
+        let initial_state = backend.state();
+        let engine = TerminalEngine::new(80, 24);
+        let (ui_tx, ui_rx) = flume::unbounded::<UiUpdate>();
+        let redraw_pending = Arc::new(AtomicBool::new(false));
+
+        // Spawn Tokio reader task consuming `SessionEvent`s from the backend.
+        if let Some(mut event_rx) = backend.take_events() {
+            let engine_bg = engine.clone();
+            let ui_tx_bg = ui_tx.clone();
+            let redraw_flag = redraw_pending.clone();
+
+            tokio_handle.spawn(async move {
+                while let Some(event) = event_rx.recv().await {
+                    match event {
+                        SessionEvent::Output(bytes) => {
+                            engine_bg.feed_bytes(&bytes);
+                            if !redraw_flag.swap(true, Ordering::AcqRel) {
+                                let _ = ui_tx_bg.send(UiUpdate::Redraw);
+                            }
+                        }
+                        SessionEvent::StateChanged(state) => {
+                            let _ = ui_tx_bg.send(UiUpdate::StateChanged(state));
+                        }
+                        SessionEvent::TitleChanged(title) => {
+                            let _ = ui_tx_bg.send(UiUpdate::TitleChanged(title));
+                        }
+                        SessionEvent::Exited(code) => {
+                            let _ = ui_tx_bg.send(UiUpdate::Exited(code));
+                        }
+                    }
+                }
+            });
+        }
+
+        // Spawn GPUI task bridging updates onto the UI thread with coalescing.
+        let redraw_flag_ui = redraw_pending.clone();
+        let event_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            while let Ok(first) = ui_rx.recv_async().await {
+                let mut batch = vec![first];
+                while let Ok(more) = ui_rx.try_recv() {
+                    batch.push(more);
+                }
+                redraw_flag_ui.store(false, Ordering::Release);
+
+                let update_ok = this.update(cx, |view, cx| {
+                    for update in batch {
+                        match update {
+                            UiUpdate::Redraw => {}
+                            UiUpdate::StateChanged(state) => {
+                                view.state = state;
+                            }
+                            UiUpdate::TitleChanged(title) => {
+                                view.title = title.into();
+                            }
+                            UiUpdate::Exited(code) => {
+                                view.exit_code = code;
+                                view.state = SessionState::Disconnected;
+                            }
+                        }
+                    }
+                    // Refresh search matches if search bar is open.
+                    if view.search_open && !view.search_query.is_empty() {
+                        view.search_matches = view.engine.search_scrollback(&view.search_query);
+                        if view.active_match_idx >= view.search_matches.len() {
+                            view.active_match_idx = 0;
+                        }
+                    }
+                    cx.notify();
+                });
+
+                if update_ok.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            focus_handle: cx.focus_handle(),
+            session_id,
+            title: title.into(),
+            state: initial_state,
+            exit_code: None,
+            backend,
+            tokio_handle,
+            engine,
+            scheme,
+            font_size: DEFAULT_FONT_SIZE,
+            prefs: TerminalPrefs::default(),
+            highlight_rules: CompiledHighlightRule::compile_all(default_highlight_rules()),
+            selection_anchor: None,
+            selection_end: None,
+            selecting: false,
+            grid_metrics: Arc::new(Mutex::new(GridMetrics::default())),
+            hovered_url: None,
+            copied_notice: false,
+            _copied_task: None,
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            active_match_idx: 0,
+            _event_task: event_task,
+        }
+    }
+
+    /// Write raw bytes to the underlying session backend asynchronously.
+    /// Used by keyboard input, Snippets, and Broadcast Input.
+    pub fn send_bytes(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let backend = self.backend.clone();
+        self.tokio_handle.spawn(async move {
+            if let Err(err) = backend.write(&bytes).await {
+                warn!("terminal write failed: {err}");
+            }
+        });
+    }
+
+    /// Switch the active terminal color scheme.
+    pub fn set_color_scheme(&mut self, scheme: TerminalColorScheme, cx: &mut Context<Self>) {
+        self.scheme = scheme;
+        cx.notify();
+    }
+
+    /// Update terminal behavior preferences (copy-on-select, right-click paste, URL click, highlights).
+    pub fn set_prefs(&mut self, prefs: TerminalPrefs, cx: &mut Context<Self>) {
+        self.prefs = prefs;
+        if !self.prefs.cmd_click_url {
+            self.hovered_url = None;
+        }
+        cx.notify();
+    }
+
+    /// Update keyword/regex highlight rules.
+    pub fn set_highlight_rules(&mut self, rules: Vec<HighlightRule>, cx: &mut Context<Self>) {
+        self.highlight_rules = CompiledHighlightRule::compile_all(rules);
+        cx.notify();
+    }
+
+    pub fn color_scheme(&self) -> TerminalColorScheme {
+        self.scheme
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.state.clone()
+    }
+
+    pub fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    pub fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    pub fn engine(&self) -> &TerminalEngine {
+        &self.engine
+    }
+
+    /// Gracefully close the underlying session backend.
+    pub fn close_session(&self) {
+        let backend = self.backend.clone();
+        self.tokio_handle.spawn(async move {
+            if let Err(err) = backend.close().await {
+                warn!("terminal close failed: {err}");
+            }
+        });
+    }
+
+    fn toggle_search(&mut self, cx: &mut Context<Self>) {
+        self.search_open = !self.search_open;
+        if !self.search_open {
+            self.search_query.clear();
+            self.search_matches.clear();
+            self.active_match_idx = 0;
+        }
+        cx.notify();
+    }
+
+    fn update_search(&mut self) {
+        self.search_matches = self.engine.search_scrollback(&self.search_query);
+        self.active_match_idx = 0;
+    }
+
+    fn cycle_search_match(&mut self, forward: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len();
+        if forward {
+            self.active_match_idx = (self.active_match_idx + 1) % len;
+        } else {
+            self.active_match_idx = (self.active_match_idx + len - 1) % len;
+        }
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (anchor, end) = (self.selection_anchor?, self.selection_end?);
+        if anchor == end {
+            return None;
+        }
+        let metrics = self.grid_metrics.lock().ok()?;
+        let text = extract_selected_text(&metrics.lines, anchor, end);
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    fn show_copied_toast(&mut self, cx: &mut Context<Self>) {
+        self.copied_notice = true;
+        cx.notify();
+        self._copied_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.copied_notice = false;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let snapshot = self.engine.snapshot();
+            let bytes = if snapshot.bracketed_paste_mode {
+                let mut out = Vec::with_capacity(text.len() + 12);
+                out.extend_from_slice(b"\x1b[200~");
+                out.extend_from_slice(text.as_bytes());
+                out.extend_from_slice(b"\x1b[201~");
+                out
+            } else {
+                text.into_bytes()
+            };
+            self.engine.scroll_to_bottom();
+            self.send_bytes(bytes);
+        }
+    }
+
+    fn handle_left_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+
+        let (cell, line_text) = {
+            let Ok(metrics) = self.grid_metrics.lock() else {
+                return;
+            };
+            let cell = metrics.pos_to_cell(event.position);
+            let line = metrics.line_text(cell.0).map(ToOwned::to_owned);
+            (cell, line)
+        };
+
+        // Cmd+Click opens URL under cursor without starting a selection.
+        if event.modifiers.platform && self.prefs.cmd_click_url {
+            if let Some(line) = line_text.as_deref() {
+                if let Some(url_match) = find_url_at_col(line, cell.1) {
+                    cx.open_url(&url_match.url);
+                    return;
+                }
+            }
+        }
+
+        // Double-click selects word under cursor.
+        if event.click_count == 2 {
+            if let Some(line) = line_text.as_deref() {
+                if let Some((start_col, end_col)) = word_bounds_at_col(line, cell.1) {
+                    self.selection_anchor = Some((cell.0, start_col));
+                    self.selection_end = Some((cell.0, end_col));
+                    self.selecting = false;
+                    if self.prefs.copy_on_select {
+                        if let Some(text) = self.selected_text() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            self.show_copied_toast(cx);
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        self.selection_anchor = Some(cell);
+        self.selection_end = Some(cell);
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn handle_right_mouse_down(
+        &mut self,
+        _event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        if self.prefs.right_click_paste {
+            self.paste_from_clipboard(cx);
+        }
+    }
+
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (cell, line_text) = {
+            let Ok(metrics) = self.grid_metrics.lock() else {
+                return;
+            };
+            let cell = metrics.pos_to_cell(event.position);
+            let line = if self.prefs.cmd_click_url && event.modifiers.platform {
+                metrics.line_text(cell.0).map(ToOwned::to_owned)
+            } else {
+                None
+            };
+            (cell, line)
+        };
+
+        let mut changed = false;
+
+        if self.selecting && self.selection_end != Some(cell) {
+            self.selection_end = Some(cell);
+            changed = true;
+        }
+
+        let new_hover = if self.prefs.cmd_click_url && event.modifiers.platform {
+            line_text
+                .as_deref()
+                .and_then(|line| find_url_at_col(line, cell.1))
+                .map(|m| (cell.0, m))
+        } else {
+            None
+        };
+
+        if self.hovered_url != new_hover {
+            self.hovered_url = new_hover;
+            changed = true;
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn handle_left_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting {
+            return;
+        }
+        self.selecting = false;
+
+        if self.selection_anchor == self.selection_end {
+            self.selection_anchor = None;
+            self.selection_end = None;
+            cx.notify();
+            return;
+        }
+
+        if self.prefs.copy_on_select {
+            if let Some(text) = self.selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.show_copied_toast(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let mods = ks.modifiers;
+
+        // Cmd+F toggles inline scrollback search.
+        if mods.platform && ks.key.eq_ignore_ascii_case("f") {
+            self.toggle_search(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Route input to search bar when open.
+        if self.search_open {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.toggle_search(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    self.cycle_search_match(!mods.shift);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    self.search_query.pop();
+                    self.update_search();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ if !mods.platform && !mods.control => {
+                    if let Some(kc) = ks.key_char.as_deref() {
+                        if !kc.is_empty() {
+                            self.search_query.push_str(kc);
+                            self.update_search();
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    } else if ks.key.chars().count() == 1 {
+                        self.search_query.push_str(&ks.key);
+                        self.update_search();
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Cmd+Up / Cmd+Down jump between OSC 133 shell prompts.
+        if mods.platform && ks.key == "up" {
+            if self.engine.jump_to_prev_prompt() {
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if mods.platform && ks.key == "down" {
+            if self.engine.jump_to_next_prompt() {
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+C copies active selection if present, otherwise visible terminal text.
+        if mods.platform && ks.key.eq_ignore_ascii_case("c") {
+            let text = self
+                .selected_text()
+                .unwrap_or_else(|| self.engine.snapshot().visible_text());
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.show_copied_toast(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+V pastes from clipboard, respecting bracketed paste mode.
+        if mods.platform && ks.key.eq_ignore_ascii_case("v") {
+            self.paste_from_clipboard(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Forward terminal keystrokes to the backend.
+        let snapshot = self.engine.snapshot();
+        if let Some(bytes) = keystroke_to_bytes(ks, snapshot.app_cursor_mode) {
+            if snapshot.display_offset > 0 {
+                self.engine.scroll_to_bottom();
+                cx.notify();
+            }
+            self.send_bytes(bytes);
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line_height = px(self.font_size * LINE_HEIGHT_MULTIPLIER);
+        let delta_y = f32::from(event.delta.pixel_delta(line_height).y);
+        let lines = (delta_y / f32::from(line_height)).round() as i32;
+        let delta = if lines != 0 {
+            lines
+        } else if delta_y > 0.0 {
+            1
+        } else if delta_y < 0.0 {
+            -1
+        } else {
+            0
+        };
+        if delta != 0 {
+            self.engine.scroll_display(delta);
+            cx.notify();
+        }
+    }
+
+    fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.scheme.palette();
+        let count_label = if self.search_query.is_empty() {
+            "Type to search".to_string()
+        } else if self.search_matches.is_empty() {
+            "0 matches".to_string()
+        } else {
+            format!("{}/{}", self.active_match_idx + 1, self.search_matches.len())
+        };
+
+        div()
+            .absolute()
+            .top(px(8.0))
+            .right(px(12.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(palette.selection_bg)
+            .border_1()
+            .border_color(palette.ansi[8])
+            .text_xs()
+            .text_color(palette.fg)
+            .child(div().text_color(palette.ansi[4]).child("Find:"))
+            .child(
+                div()
+                    .min_w(px(120.0))
+                    .max_w(px(220.0))
+                    .overflow_hidden()
+                    .child(if self.search_query.is_empty() {
+                        SharedString::from("...")
+                    } else {
+                        SharedString::from(self.search_query.clone())
+                    }),
+            )
+            .child(div().text_color(palette.ansi[8]).child(count_label))
+            .child(
+                div()
+                    .id("close-terminal-search")
+                    .px(px(4.0))
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_search(cx)))
+                    .child("×"),
+            )
+    }
+
+    fn render_copied_toast(&self) -> impl IntoElement {
+        let palette = self.scheme.palette();
+        div()
+            .absolute()
+            .bottom(px(10.0))
+            .right(px(12.0))
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded(px(5.0))
+            .bg(palette.selection_bg)
+            .border_1()
+            .border_color(palette.ansi[2])
+            .text_xs()
+            .text_color(palette.ansi[2])
+            .child("Copied")
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scheme = self.scheme;
+        let palette = scheme.palette();
+        let font_size = px(self.font_size);
+        let line_height = px(self.font_size * LINE_HEIGHT_MULTIPLIER);
+        let engine = self.engine.clone();
+        let backend = self.backend.clone();
+        let tokio_handle = self.tokio_handle.clone();
+        let search_matches = if self.search_open {
+            self.search_matches.clone()
+        } else {
+            Vec::new()
+        };
+        let active_match_idx = self.active_match_idx;
+        let is_focused = self.focus_handle.is_focused(window);
+        let highlight_enabled = self.prefs.highlight_enabled;
+        let highlight_rules = if highlight_enabled {
+            self.highlight_rules.clone()
+        } else {
+            Vec::new()
+        };
+        let selection = match (self.selection_anchor, self.selection_end) {
+            (Some(a), Some(b)) if a != b => Some(normalize_selection(a, b)),
+            _ => None,
+        };
+        let hovered_url = self.hovered_url.clone();
+        let grid_metrics = self.grid_metrics.clone();
+
+        let term_canvas = canvas(
+            move |bounds, window, _cx| {
+                prepaint_terminal(
+                    bounds,
+                    window,
+                    &engine,
+                    &backend,
+                    &tokio_handle,
+                    scheme,
+                    font_size,
+                    line_height,
+                    &search_matches,
+                    active_match_idx,
+                    is_focused,
+                    &highlight_rules,
+                    selection,
+                    hovered_url.as_ref(),
+                    &grid_metrics,
+                )
+            },
+            move |bounds, state, window, cx| {
+                paint_terminal(bounds, state, window, cx);
+            },
+        )
+        .size_full();
+
+        div()
+            .id(("terminal-view", self.session_id.as_uuid().as_u128() as usize))
+            .relative()
+            .size_full()
+            .bg(palette.bg)
+            .overflow_hidden()
+            .when(self.hovered_url.is_some(), |el| el.cursor_pointer())
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_left_mouse_down))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(Self::handle_right_mouse_down),
+            )
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_left_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_left_mouse_up))
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .child(term_canvas)
+            .when(self.search_open, |el| el.child(self.render_search_bar(cx)))
+            .when(self.copied_notice, |el| el.child(self.render_copied_toast()))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RunStyle {
+    color: Hsla,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strikethrough: bool,
+}
+
+fn push_styled_segment(
+    runs: &mut Vec<TextRun>,
+    text: &str,
+    start_col: usize,
+    base_style: RunStyle,
+    highlights: &[HighlightMatch],
+    url_range: Option<(usize, usize)>,
+) {
+    if text.is_empty() {
+        return;
+    }
+
+    // Fast path when no keyword highlight or hovered URL applies to this row.
+    if highlights.is_empty() && url_range.is_none() {
+        runs.push(make_text_run(text.len(), base_style));
+        return;
+    }
+
+    let mut cur_col = start_col;
+    let mut active_style: Option<RunStyle> = None;
+    let mut active_bytes = 0usize;
+
+    for ch in text.chars() {
+        let mut style = base_style;
+
+        if let Some(hl) = highlights
+            .iter()
+            .find(|h| cur_col >= h.start_col && cur_col < h.end_col)
+        {
+            if let Some(fg_hex) = hl.fg_color {
+                style.color = rgb(fg_hex).into();
+            }
+            if hl.bold {
+                style.bold = true;
+            }
+        }
+
+        if let Some((u_start, u_end)) = url_range {
+            if cur_col >= u_start && cur_col < u_end {
+                style.underline = true;
+            }
+        }
+
+        let char_bytes = ch.len_utf8();
+        match active_style {
+            Some(prev) if prev == style => {
+                active_bytes += char_bytes;
+            }
+            Some(prev) => {
+                runs.push(make_text_run(active_bytes, prev));
+                active_style = Some(style);
+                active_bytes = char_bytes;
+            }
+            None => {
+                active_style = Some(style);
+                active_bytes = char_bytes;
+            }
+        }
+        cur_col += 1;
+    }
+
+    if let Some(style) = active_style {
+        if active_bytes > 0 {
+            runs.push(make_text_run(active_bytes, style));
+        }
+    }
+}
+
+fn make_text_run(len: usize, style: RunStyle) -> TextRun {
+    TextRun {
+        len,
+        font: monospace_font(style.bold, style.italic),
+        color: style.color,
+        background_color: None,
+        underline: if style.underline {
+            Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(style.color),
+                wavy: false,
+            })
+        } else {
+            None
+        },
+        strikethrough: if style.strikethrough {
+            Some(StrikethroughStyle {
+                thickness: px(1.0),
+                color: Some(style.color),
+            })
+        } else {
+            None
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepaint_terminal(
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    engine: &TerminalEngine,
+    backend: &Arc<dyn SessionBackend>,
+    tokio_handle: &tokio::runtime::Handle,
+    scheme: TerminalColorScheme,
+    font_size: Pixels,
+    line_height: Pixels,
+    search_matches: &[SearchMatch],
+    active_match_idx: usize,
+    is_focused: bool,
+    highlight_rules: &[CompiledHighlightRule],
+    selection: Option<((usize, usize), (usize, usize))>,
+    hovered_url: Option<&(usize, UrlMatch)>,
+    grid_metrics: &Arc<Mutex<GridMetrics>>,
+) -> TerminalPrepaint {
+    let palette = scheme.palette();
+    let base_font = monospace_font(false, false);
+
+    // Measure single monospace cell width using CoreText via GPUI's text system.
+    let probe_run = TextRun {
+        len: 1,
+        font: base_font,
+        color: palette.fg.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let probe_line =
+        window
+            .text_system()
+            .shape_line(SharedString::from("M"), font_size, &[probe_run], None);
+    let cell_width = if f32::from(probe_line.width) > 1.0 {
+        probe_line.width
+    } else {
+        px(f32::from(font_size) * 0.6)
+    };
+
+    let padding = px(TERMINAL_PADDING);
+    let usable_w = (f32::from(bounds.size.width) - TERMINAL_PADDING * 2.0).max(1.0);
+    let usable_h = (f32::from(bounds.size.height) - TERMINAL_PADDING * 2.0).max(1.0);
+    let cols = ((usable_w / f32::from(cell_width)).floor() as usize).max(2);
+    let rows = ((usable_h / f32::from(line_height)).floor() as usize).max(1);
+
+    // Auto-resize engine and backend PTY when viewport bounds change.
+    if engine.dimensions() != (cols, rows) {
+        engine.resize(cols, rows);
+        let backend_clone = backend.clone();
+        let cols_u16 = cols.min(u16::MAX as usize) as u16;
+        let rows_u16 = rows.min(u16::MAX as usize) as u16;
+        tokio_handle.spawn(async move {
+            if let Err(err) = backend_clone.resize(cols_u16, rows_u16).await {
+                warn!("terminal resize failed: {err}");
+            }
+        });
+    }
+
+    let snapshot: TerminalSnapshot = engine.snapshot();
+    let origin_offset = point(bounds.origin.x + padding, bounds.origin.y + padding);
+
+    let mut bg_quads = Vec::new();
+    let mut gutter_quads = Vec::new();
+    let mut highlight_quads = Vec::new();
+    let mut selection_quads = Vec::new();
+    let mut shaped_rows = Vec::with_capacity(snapshot.lines.len());
+    let mut cached_lines: Vec<String> = vec![String::new(); snapshot.rows];
+
+    let default_bg_color = Color::Named(NamedColor::Background);
+    let selection_color: Hsla = Rgba {
+        a: 0.55,
+        ..palette.selection_bg
+    }
+    .into();
+
+    for line in &snapshot.lines {
+        let row_y = origin_offset.y + line_height * (line.row as f32);
+
+        // OSC 133 prompt status gutter bar at left edge of row.
+        if let Some(status) = line.command_status {
+            let color: Hsla = match status {
+                CommandStatus::Succeeded => rgb(0xa6e3a1).into(),
+                CommandStatus::Failed(_) => rgb(0xf38ba8).into(),
+                CommandStatus::Running => rgb(0xf9e2af).into(),
+            };
+            let bar_h = (f32::from(line_height) - 4.0).max(2.0);
+            gutter_quads.push(BgQuad {
+                bounds: Bounds::new(
+                    point(bounds.origin.x + px(2.0), row_y + px(2.0)),
+                    size(px(3.0), px(bar_h)),
+                ),
+                color,
+            });
+        }
+
+        // Selection highlight quad for this row.
+        if let Some(((s_row, s_col), (e_row, e_col))) = selection {
+            if line.row >= s_row && line.row <= e_row {
+                let col_start = if line.row == s_row { s_col } else { 0 };
+                let col_end = if line.row == e_row {
+                    e_col
+                } else {
+                    snapshot.cols
+                };
+                if col_end > col_start {
+                    let x = origin_offset.x + cell_width * (col_start as f32);
+                    let w = cell_width * ((col_end - col_start) as f32);
+                    selection_quads.push(BgQuad {
+                        bounds: Bounds::new(point(x, row_y), size(w, line_height)),
+                        color: selection_color,
+                    });
+                }
+            }
+        }
+
+        // Search highlights for this visible grid line.
+        for (idx, m) in search_matches.iter().enumerate() {
+            if m.line == line.grid_line {
+                let x = origin_offset.x + cell_width * (m.start_col as f32);
+                let w = cell_width * ((m.end_col.saturating_sub(m.start_col)) as f32);
+                let color: Hsla = if idx == active_match_idx {
+                    Rgba {
+                        r: 0.98,
+                        g: 0.72,
+                        b: 0.18,
+                        a: 0.55,
+                    }
+                    .into()
+                } else {
+                    Rgba {
+                        r: 0.95,
+                        g: 0.85,
+                        b: 0.35,
+                        a: 0.28,
+                    }
+                    .into()
+                };
+                highlight_quads.push(BgQuad {
+                    bounds: Bounds::new(point(x, row_y), size(w, line_height)),
+                    color,
+                });
+            }
+        }
+
+        if line.spans.is_empty() {
+            continue;
+        }
+
+        // Build full column-aligned row text first so keyword highlighting can match across spans.
+        let mut row_text = String::with_capacity(snapshot.cols);
+        let mut cur_col = 0usize;
+        for span in &line.spans {
+            if span.start_col > cur_col {
+                for _ in 0..(span.start_col - cur_col) {
+                    row_text.push(' ');
+                }
+            }
+            row_text.push_str(&span.text);
+            cur_col = span.start_col + span.col_len;
+        }
+
+        if line.row < cached_lines.len() {
+            cached_lines[line.row] = row_text.clone();
+        }
+
+        // Compute keyword highlights for this row.
+        let row_highlights = if !highlight_rules.is_empty() {
+            find_line_highlights(&row_text, highlight_rules)
+        } else {
+            Vec::new()
+        };
+
+        // Emit background quads for keyword highlights that specify bg_color.
+        for hl in &row_highlights {
+            if let Some(bg_hex) = hl.bg_color {
+                let x = origin_offset.x + cell_width * (hl.start_col as f32);
+                let w = cell_width * ((hl.end_col.saturating_sub(hl.start_col)) as f32);
+                let bg_rgba = Rgba {
+                    a: 0.45,
+                    ..rgb(bg_hex)
+                };
+                highlight_quads.push(BgQuad {
+                    bounds: Bounds::new(point(x, row_y), size(w, line_height)),
+                    color: bg_rgba.into(),
+                });
+            }
+        }
+
+        let url_range = hovered_url.and_then(|(u_row, u_match)| {
+            if *u_row == line.row {
+                Some((u_match.start_col, u_match.end_col))
+            } else {
+                None
+            }
+        });
+
+        let mut runs: Vec<TextRun> = Vec::with_capacity(line.spans.len());
+        let mut cur_col = 0usize;
+
+        for span in &line.spans {
+            // Fill any gap before span.start_col with spaces.
+            if span.start_col > cur_col {
+                let gap = span.start_col - cur_col;
+                let gap_text = " ".repeat(gap);
+                let gap_style = RunStyle {
+                    color: palette.fg.into(),
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                    strikethrough: false,
+                };
+                push_styled_segment(
+                    &mut runs,
+                    &gap_text,
+                    cur_col,
+                    gap_style,
+                    &row_highlights,
+                    url_range,
+                );
+            }
+
+            if span.bg != default_bg_color {
+                let bg_rgba = scheme.resolve_color(span.bg);
+                if bg_rgba != palette.bg {
+                    let x = origin_offset.x + cell_width * (span.start_col as f32);
+                    let w = cell_width * (span.col_len as f32);
+                    bg_quads.push(BgQuad {
+                        bounds: Bounds::new(point(x, row_y), size(w, line_height)),
+                        color: bg_rgba.into(),
+                    });
+                }
+            }
+
+            let mut fg_rgba = scheme.resolve_color(span.fg);
+            if span.dim {
+                fg_rgba.r *= 0.66;
+                fg_rgba.g *= 0.66;
+                fg_rgba.b *= 0.66;
+            }
+            let base_style = RunStyle {
+                color: fg_rgba.into(),
+                bold: span.bold,
+                italic: span.italic,
+                underline: span.underline,
+                strikethrough: span.strikethrough,
+            };
+
+            push_styled_segment(
+                &mut runs,
+                &span.text,
+                span.start_col,
+                base_style,
+                &row_highlights,
+                url_range,
+            );
+            cur_col = span.start_col + span.col_len;
+        }
+
+        if !row_text.is_empty() {
+            let shaped = window.text_system().shape_line(
+                SharedString::from(row_text),
+                font_size,
+                &runs,
+                None,
+            );
+            shaped_rows.push(PrepaintRow {
+                row_index: line.row,
+                shaped,
+            });
+        }
+    }
+
+    // Update cached grid metrics for mouse hit-testing and text selection.
+    if let Ok(mut metrics) = grid_metrics.lock() {
+        metrics.origin = origin_offset;
+        metrics.cell_width = cell_width;
+        metrics.line_height = line_height;
+        metrics.cols = snapshot.cols;
+        metrics.rows = snapshot.rows;
+        metrics.lines = cached_lines;
+    }
+
+    // Cursor quad.
+    let cursor_quad = snapshot.cursor.map(|cur| {
+        let x = origin_offset.x + cell_width * (cur.col as f32);
+        let y = origin_offset.y + line_height * (cur.row as f32);
+        let cursor_rgba = if is_focused {
+            Rgba {
+                a: 0.72,
+                ..palette.cursor
+            }
+        } else {
+            Rgba {
+                a: 0.30,
+                ..palette.cursor
+            }
+        };
+        let cursor_bounds = match cur.shape {
+            CursorShape::Beam => Bounds::new(point(x, y), size(px(2.0), line_height)),
+            CursorShape::Underline => Bounds::new(
+                point(x, y + line_height - px(2.0)),
+                size(cell_width, px(2.0)),
+            ),
+            _ => Bounds::new(point(x, y), size(cell_width, line_height)),
+        };
+        BgQuad {
+            bounds: cursor_bounds,
+            color: cursor_rgba.into(),
+        }
+    });
+
+    TerminalPrepaint {
+        bg: palette.bg.into(),
+        line_height,
+        origin_offset,
+        bg_quads,
+        gutter_quads,
+        highlight_quads,
+        selection_quads,
+        cursor_quad,
+        rows: shaped_rows,
+    }
+}
+
+fn paint_terminal(
+    bounds: Bounds<Pixels>,
+    state: TerminalPrepaint,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    // 1. Fill terminal background.
+    window.paint_quad(fill(bounds, state.bg));
+
+    // 2. Paint cell background spans.
+    for quad in &state.bg_quads {
+        window.paint_quad(fill(quad.bounds, quad.color));
+    }
+
+    // 2b. Paint OSC 133 prompt status gutter indicators.
+    for quad in &state.gutter_quads {
+        window.paint_quad(fill(quad.bounds, quad.color));
+    }
+
+    // 3. Paint search & keyword background highlights.
+    for quad in &state.highlight_quads {
+        window.paint_quad(fill(quad.bounds, quad.color));
+    }
+
+    // 4. Paint mouse selection highlights.
+    for quad in &state.selection_quads {
+        window.paint_quad(fill(quad.bounds, quad.color));
+    }
+
+    // 5. Paint cursor behind text so block cursor keeps glyph legible.
+    if let Some(cursor) = &state.cursor_quad {
+        window.paint_quad(fill(cursor.bounds, cursor.color));
+    }
+
+    // 6. Paint shaped text rows.
+    for row in &state.rows {
+        let origin = point(
+            state.origin_offset.x,
+            state.origin_offset.y + state.line_height * (row.row_index as f32),
+        );
+        let _ = row
+            .shaped
+            .paint(origin, state.line_height, TextAlign::Left, None, window, cx);
+    }
+}
+
+fn monospace_font(bold: bool, italic: bool) -> Font {
+    Font {
+        family: SharedString::from(DEFAULT_FONT_FAMILY),
+        features: Default::default(),
+        fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+            "SF Mono".to_string(),
+            "Monaco".to_string(),
+        ])),
+        weight: if bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        },
+        style: if italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
+    }
+}

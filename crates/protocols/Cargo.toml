@@ -1,0 +1,17 @@
+[package]
+name = "tc-protocols"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tc-core.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+portable-pty.workspace = true
+tokio-serial.workspace = true
+serialport.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+regex.workspace = true

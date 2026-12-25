@@ -1,0 +1,12 @@
+# Rust / Cargo
+/target
+
+# Packaging artifacts
+/dist
+
+# macOS
+.DS_Store
+*.swp
+*.swo
+.AppleDouble
+.LSOverride

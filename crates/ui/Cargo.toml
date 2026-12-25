@@ -1,0 +1,21 @@
+[package]
+name = "tc-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono.workspace = true
+dirs.workspace = true
+flume.workspace = true
+gpui.workspace = true
+tc-core.workspace = true
+tc-protocols.workspace = true
+tc-sftp.workspace = true
+tc-ssh.workspace = true
+tc-terminal.workspace = true
+tc-vault.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

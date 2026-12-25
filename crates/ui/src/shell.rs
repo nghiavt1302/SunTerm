@@ -1,0 +1,2399 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{
+    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, WeakEntity, Window, div, prelude::FluentBuilder, px,
+};
+use tc_core::{
+    AuthMethod, ForwardType, Group, HighlightRule, Host, KnownHost, LocalEditor, LoginScriptStep,
+    PortForwardRule, Protocol, SessionBackend, Snippet, SshKeyMeta, TerminalPrefs,
+    default_highlight_rules,
+};
+use tc_protocols::{
+    LocalPtyBackend, LocalPtyConfig, LoginScriptBackend, MoshBackend, MoshCliParams, SerialBackend,
+    SerialConfig, SerialPortInfo, TelnetBackend, TelnetConfig, list_serial_ports,
+};
+use tc_ssh::{
+    HostKeyDecision, HostKeyVerifier, HostMonitor, PortForwardManager, SshAuth, SshConnectConfig,
+    SshConnection, SshConnectionPool, TunnelStatus,
+};
+use tc_terminal::{TerminalColorScheme, TerminalView, keystroke_to_bytes};
+use tc_vault::{Vault, VaultStatus};
+use tracing::error;
+use uuid::Uuid;
+
+use crate::actions::{
+    CloseTab, LockVault, NewSftpTab, NewTab, SplitHorizontal, SplitVertical, ToggleBroadcast,
+    ToggleQuickConnect, ToggleSidebar, ToggleTheme,
+};
+use crate::quick_connect::{PaletteItem, build_palette_items};
+use crate::sftp_view::SftpTabView;
+use crate::split_pane::{PaneId, SplitAxis, TerminalTab};
+use crate::ssh_helper::{
+    HostKeyPromptRequest, QuickConnectTarget, build_ssh_config_for_host,
+    create_vault_host_key_verifier,
+};
+use crate::text_input::TextInput;
+use crate::theme::{SharedTheme, ThemeMode, ThemePalette};
+
+/// Primary navigation sections inside the collapsible sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarSection {
+    Hosts,
+    Sftp,
+    Keychain,
+    PortFwd,
+    Snippets,
+    KnownHosts,
+    Settings,
+}
+
+impl SidebarSection {
+    pub(crate) const PRIMARY: [Self; 6] = [
+        Self::Hosts,
+        Self::Sftp,
+        Self::Keychain,
+        Self::PortFwd,
+        Self::Snippets,
+        Self::KnownHosts,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hosts => "Hosts",
+            Self::Sftp => "SFTP",
+            Self::Keychain => "Keychain",
+            Self::PortFwd => "Port Fwd",
+            Self::Snippets => "Snippets",
+            Self::KnownHosts => "Known Hosts",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+/// Inline connection test state for the Add Host form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostTestStatus {
+    Testing,
+    Success(String),
+    Failed(String),
+}
+
+/// Content backing a top-level tab.
+pub enum TabContent {
+    Vault,
+    Terminal(TerminalTab),
+    Sftp(Entity<SftpTabView>),
+}
+
+/// Top tab bar entry. Index 0 is always the fixed Vault tab.
+pub struct TabItem {
+    pub id: usize,
+    pub title: SharedString,
+    pub closable: bool,
+    pub content: TabContent,
+}
+
+impl TabItem {
+    pub fn is_vault(&self) -> bool {
+        matches!(self.content, TabContent::Vault)
+    }
+}
+
+/// Root GPUI view for SunTerm.
+pub struct AppShell {
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) tokio_rt: Arc<tokio::runtime::Runtime>,
+    pub(crate) vault: Arc<Vault>,
+    pub(crate) ssh_pool: SshConnectionPool,
+    pub(crate) forward_manager: Arc<PortForwardManager>,
+    pub(crate) host_key_verifier: Arc<dyn HostKeyVerifier>,
+    pub(crate) theme: SharedTheme,
+    pub(crate) theme_mode: ThemeMode,
+    pub(crate) terminal_scheme: TerminalColorScheme,
+    pub(crate) terminal_prefs: TerminalPrefs,
+    pub(crate) highlight_rules: Vec<HighlightRule>,
+    pub(crate) local_editor: Arc<Mutex<LocalEditor>>,
+    pub(crate) sidebar_open: bool,
+    pub(crate) active_section: SidebarSection,
+    pub(crate) tabs: Vec<TabItem>,
+    pub(crate) active_tab_id: usize,
+    pub(crate) last_terminal_tab_id: Option<usize>,
+    pub(crate) next_tab_id: usize,
+
+    // Cached vault data (reloaded on unlock & mutations)
+    pub(crate) vault_initialized: bool,
+    pub(crate) vault_status: VaultStatus,
+    pub(crate) hosts: Vec<Host>,
+    pub(crate) groups: Vec<Group>,
+    pub(crate) ssh_keys: Vec<SshKeyMeta>,
+    pub(crate) port_forwards: Vec<PortForwardRule>,
+    pub(crate) snippets: Vec<Snippet>,
+    pub(crate) known_hosts: Vec<KnownHost>,
+    pub(crate) serial_ports: Vec<SerialPortInfo>,
+    pub(crate) selected_group_filter: Option<Uuid>,
+    pub(crate) tunnel_ssh_conns: HashMap<Uuid, Arc<SshConnection>>,
+
+    // Notification / feedback banner
+    pub(crate) banner_message: Option<(String, bool)>, // (message, is_error)
+
+    // Vault Unlock / Create form
+    pub(crate) vault_pw_input: Entity<TextInput>,
+    pub(crate) vault_pw_confirm_input: Entity<TextInput>,
+    pub(crate) vault_enable_keychain: bool,
+    pub(crate) vault_unlocking: bool,
+    pub(crate) vault_pw_autofocused: bool,
+    pub(crate) vault_error: Option<String>,
+
+    // Add Host inline form
+    pub(crate) show_add_host: bool,
+    pub(crate) host_protocol: Protocol,
+    pub(crate) host_auth_method: AuthMethod,
+    pub(crate) host_selected_key_id: Option<Uuid>,
+    pub(crate) host_selected_jump_id: Option<Uuid>,
+    pub(crate) host_label_input: Entity<TextInput>,
+    pub(crate) host_hostname_input: Entity<TextInput>,
+    pub(crate) host_port_input: Entity<TextInput>,
+    pub(crate) host_username_input: Entity<TextInput>,
+    pub(crate) host_password_input: Entity<TextInput>,
+    pub(crate) host_key_path_input: Entity<TextInput>,
+    pub(crate) host_key_passphrase_input: Entity<TextInput>,
+    pub(crate) host_tags_input: Entity<TextInput>,
+    pub(crate) host_baud_input: Entity<TextInput>,
+    pub(crate) host_login_scripts: Vec<LoginScriptStep>,
+    pub(crate) host_script_expect_input: Entity<TextInput>,
+    pub(crate) host_script_send_input: Entity<TextInput>,
+    pub(crate) host_script_is_regex: bool,
+    pub(crate) host_test_status: Option<HostTestStatus>,
+
+    // Import SSH Key inline form
+    pub(crate) show_import_key: bool,
+    pub(crate) key_name_input: Entity<TextInput>,
+    pub(crate) key_pem_input: Entity<TextInput>,
+    pub(crate) key_passphrase_input: Entity<TextInput>,
+
+    // Add Port Forward inline form
+    pub(crate) show_add_pf: bool,
+    pub(crate) pf_type: ForwardType,
+    pub(crate) pf_host_id: Option<Uuid>,
+    pub(crate) pf_label_input: Entity<TextInput>,
+    pub(crate) pf_bind_addr_input: Entity<TextInput>,
+    pub(crate) pf_bind_port_input: Entity<TextInput>,
+    pub(crate) pf_target_host_input: Entity<TextInput>,
+    pub(crate) pf_target_port_input: Entity<TextInput>,
+
+    // Add Snippet inline form & variable runner
+    pub(crate) show_add_snippet: bool,
+    pub(crate) snippet_name_input: Entity<TextInput>,
+    pub(crate) snippet_category_input: Entity<TextInput>,
+    pub(crate) snippet_script_input: Entity<TextInput>,
+    pub(crate) running_snippet: Option<Snippet>,
+    pub(crate) snippet_var_inputs: Vec<(String, Entity<TextInput>)>,
+
+    // Settings Backup & Highlight Rule form
+    pub(crate) backup_path_input: Entity<TextInput>,
+    pub(crate) backup_password_input: Entity<TextInput>,
+    pub(crate) hl_name_input: Entity<TextInput>,
+    pub(crate) hl_pattern_input: Entity<TextInput>,
+    pub(crate) hl_selected_color: u32,
+    pub(crate) hl_bold: bool,
+
+    // Quick Connect (Cmd+K) modal
+    pub(crate) quick_connect_open: bool,
+    pub(crate) quick_connect_input: Entity<TextInput>,
+    pub(crate) quick_connect_query: String,
+
+    // TOFU Host Key Verification modal
+    pub(crate) pending_host_key: Option<HostKeyPromptRequest>,
+    _tofu_task: gpui::Task<()>,
+    _monitor_task: gpui::Task<()>,
+}
+
+impl AppShell {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let tokio_rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_name("tc-tokio")
+                .build()
+                .expect("failed to initialize Tokio multi-thread runtime"),
+        );
+
+        let vault_path = Vault::default_path();
+        let vault = Arc::new(
+            Vault::open(&vault_path).unwrap_or_else(|err| {
+                error!("failed to open vault at {}: {err}; falling back to temp", vault_path.display());
+                let fallback = std::env::temp_dir().join("sunterm-fallback.db");
+                Vault::open(&fallback).expect("failed to open fallback vault")
+            }),
+        );
+        let vault_initialized = vault.is_initialized().unwrap_or(false);
+        let vault_status = vault.status();
+        let terminal_prefs = vault.load_terminal_prefs().unwrap_or_default();
+        let highlight_rules = vault
+            .load_highlight_rules()
+            .unwrap_or_else(|_| default_highlight_rules());
+        let local_editor = Arc::new(Mutex::new(terminal_prefs.local_editor.clone()));
+
+        let (tofu_tx, tofu_rx) = flume::unbounded::<HostKeyPromptRequest>();
+        let host_key_verifier = create_vault_host_key_verifier(vault.clone(), tofu_tx);
+
+        // Background GPUI task receiving TOFU host key prompts from russh handshakes.
+        let tofu_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            while let Ok(req) = tofu_rx.recv_async().await {
+                let ok = this.update(cx, |shell, cx| {
+                    // Reject any superseded pending request cleanly
+                    if let Some(prev) = shell.pending_host_key.replace(req) {
+                        let _ = prev.respond.send(HostKeyDecision::Reject);
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Lightweight 2s timer that triggers a UI redraw ONLY while the active tab
+        // is an SSH terminal tab with live host monitoring enabled.
+        let monitor_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let ok = this.update(cx, |shell, cx| {
+                    let active_has_monitor = shell
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == shell.active_tab_id)
+                        .map(|t| {
+                            matches!(
+                                &t.content,
+                                TabContent::Terminal(tt)
+                                    if tt.show_monitor && tt.host_monitor.is_some()
+                            )
+                        })
+                        .unwrap_or(false);
+                    if active_has_monitor {
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let theme = SharedTheme::new(ThemeMode::Dark);
+        let weak_shell = cx.entity().downgrade();
+
+        // Vault inputs
+        let weak_for_pw = weak_shell.clone();
+        let vault_pw_input = cx.new(|cx| {
+            TextInput::new("Master Password", true, theme.clone(), cx).on_submit(
+                move |_, _window, cx| {
+                    let _ = weak_for_pw.update(cx, |shell, cx| {
+                        if shell.vault_initialized {
+                            shell.submit_vault_unlock(cx);
+                        } else {
+                            shell.submit_vault_create(cx);
+                        }
+                    });
+                },
+            )
+        });
+        let weak_for_pw_confirm = weak_shell.clone();
+        let vault_pw_confirm_input = cx.new(|cx| {
+            TextInput::new("Confirm Master Password", true, theme.clone(), cx).on_submit(
+                move |_, _window, cx| {
+                    let _ = weak_for_pw_confirm.update(cx, |shell, cx| {
+                        if shell.vault_initialized {
+                            shell.submit_vault_unlock(cx);
+                        } else {
+                            shell.submit_vault_create(cx);
+                        }
+                    });
+                },
+            )
+        });
+
+        // Add Host inputs
+        let host_label_input =
+            cx.new(|cx| TextInput::new("Label (e.g. prod-api-1)", false, theme.clone(), cx));
+        let host_hostname_input =
+            cx.new(|cx| TextInput::new("Hostname / IP or /dev/cu.*", false, theme.clone(), cx));
+        let host_port_input = cx.new(|cx| {
+            TextInput::new("Port (default 22)", false, theme.clone(), cx).with_value("22")
+        });
+        let host_username_input = cx.new(|cx| {
+            TextInput::new("Username", false, theme.clone(), cx)
+                .with_value(crate::ssh_helper::default_username())
+        });
+        let host_password_input =
+            cx.new(|cx| TextInput::new("Password (optional)", true, theme.clone(), cx));
+        let host_key_path_input = cx.new(|cx| {
+            TextInput::new(
+                "Key file path (e.g. ~/.ssh/id_ed25519)",
+                false,
+                theme.clone(),
+                cx,
+            )
+        });
+        let host_key_passphrase_input =
+            cx.new(|cx| TextInput::new("Key passphrase (optional)", true, theme.clone(), cx));
+        let host_tags_input =
+            cx.new(|cx| TextInput::new("Tags (comma separated)", false, theme.clone(), cx));
+        let host_baud_input = cx.new(|cx| {
+            TextInput::new("Baud rate (e.g. 115200)", false, theme.clone(), cx)
+                .with_value("115200")
+        });
+        let host_script_expect_input =
+            cx.new(|cx| TextInput::new("Expect prompt...", false, theme.clone(), cx));
+        let host_script_send_input =
+            cx.new(|cx| TextInput::new("Send command...", false, theme.clone(), cx));
+
+        // Import SSH Key inputs
+        let key_name_input =
+            cx.new(|cx| TextInput::new("Key Name (e.g. deploy-key)", false, theme.clone(), cx));
+        let key_pem_input = cx.new(|cx| {
+            TextInput::new("Paste OpenSSH / PEM private key", false, theme.clone(), cx)
+        });
+        let key_passphrase_input =
+            cx.new(|cx| TextInput::new("Passphrase (optional)", true, theme.clone(), cx));
+
+        // Port Forward inputs
+        let pf_label_input =
+            cx.new(|cx| TextInput::new("Tunnel Label (e.g. pg-tunnel)", false, theme.clone(), cx));
+        let pf_bind_addr_input = cx.new(|cx| {
+            TextInput::new("Bind Address", false, theme.clone(), cx).with_value("127.0.0.1")
+        });
+        let pf_bind_port_input =
+            cx.new(|cx| TextInput::new("Bind Port (e.g. 5432)", false, theme.clone(), cx));
+        let pf_target_host_input = cx.new(|cx| {
+            TextInput::new("Target Host", false, theme.clone(), cx).with_value("127.0.0.1")
+        });
+        let pf_target_port_input =
+            cx.new(|cx| TextInput::new("Target Port (e.g. 5432)", false, theme.clone(), cx));
+
+        // Snippet inputs
+        let snippet_name_input =
+            cx.new(|cx| TextInput::new("Snippet Name", false, theme.clone(), cx));
+        let snippet_category_input =
+            cx.new(|cx| TextInput::new("Category (e.g. ops)", false, theme.clone(), cx));
+        let snippet_script_input = cx.new(|cx| {
+            TextInput::new(
+                "Command / Script (supports {{var}})",
+                false,
+                theme.clone(),
+                cx,
+            )
+        });
+
+        // Backup inputs
+        let default_backup = dirs::desktop_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("sunterm-backup.tvault")
+            .to_string_lossy()
+            .into_owned();
+        let backup_path_input = cx.new(|cx| {
+            TextInput::new("Backup .tvault path", false, theme.clone(), cx)
+                .with_value(default_backup)
+        });
+        let backup_password_input =
+            cx.new(|cx| TextInput::new("Backup encryption password", true, theme.clone(), cx));
+        let hl_name_input =
+            cx.new(|cx| TextInput::new("Rule name (e.g. HTTP 5xx)", false, theme.clone(), cx));
+        let hl_pattern_input = cx.new(|cx| {
+            TextInput::new(r"Regex pattern (e.g. \b5\d\d\b)", false, theme.clone(), cx)
+        });
+
+        // Quick Connect (Cmd+K) input
+        let weak_qc_change = weak_shell.clone();
+        let weak_qc_submit = weak_shell.clone();
+        let weak_qc_esc = weak_shell;
+        let quick_connect_input = cx.new(|cx| {
+            TextInput::new(
+                "Search hosts, snippets, actions, or type user@host:port...",
+                false,
+                theme.clone(),
+                cx,
+            )
+            .on_change(move |val, _window, cx| {
+                let q = val.to_string();
+                let _ = weak_qc_change.update(cx, |shell, cx| {
+                    shell.quick_connect_query = q;
+                    cx.notify();
+                });
+            })
+            .on_submit(move |_, window, cx| {
+                let _ = weak_qc_submit.update(cx, |shell, cx| {
+                    shell.execute_top_palette_item(window, cx);
+                });
+            })
+            .on_escape(move |_window, cx| {
+                let _ = weak_qc_esc.update(cx, |shell, cx| {
+                    shell.quick_connect_open = false;
+                    cx.notify();
+                });
+            })
+        });
+
+        let serial_ports = list_serial_ports().unwrap_or_default();
+
+        Self {
+            focus_handle: cx.focus_handle(),
+            tokio_rt,
+            vault,
+            ssh_pool: SshConnectionPool::new(),
+            forward_manager: Arc::new(PortForwardManager::new()),
+            host_key_verifier,
+            theme,
+            theme_mode: ThemeMode::Dark,
+            terminal_scheme: TerminalColorScheme::CatppuccinMocha,
+            terminal_prefs,
+            highlight_rules,
+            local_editor,
+            sidebar_open: true,
+            active_section: SidebarSection::Hosts,
+            tabs: vec![TabItem {
+                id: 0,
+                title: "Vault".into(),
+                closable: false,
+                content: TabContent::Vault,
+            }],
+            active_tab_id: 0,
+            last_terminal_tab_id: None,
+            next_tab_id: 1,
+            vault_initialized,
+            vault_status,
+            hosts: Vec::new(),
+            groups: Vec::new(),
+            ssh_keys: Vec::new(),
+            port_forwards: Vec::new(),
+            snippets: Vec::new(),
+            known_hosts: Vec::new(),
+            serial_ports,
+            selected_group_filter: None,
+            tunnel_ssh_conns: HashMap::new(),
+            banner_message: None,
+            vault_pw_input,
+            vault_pw_confirm_input,
+            vault_enable_keychain: false,
+            vault_unlocking: false,
+            vault_pw_autofocused: false,
+            vault_error: None,
+            show_add_host: false,
+            host_protocol: Protocol::Ssh,
+            host_auth_method: AuthMethod::Agent,
+            host_selected_key_id: None,
+            host_selected_jump_id: None,
+            host_label_input,
+            host_hostname_input,
+            host_port_input,
+            host_username_input,
+            host_password_input,
+            host_key_path_input,
+            host_key_passphrase_input,
+            host_tags_input,
+            host_baud_input,
+            host_login_scripts: Vec::new(),
+            host_script_expect_input,
+            host_script_send_input,
+            host_script_is_regex: false,
+            host_test_status: None,
+            show_import_key: false,
+            key_name_input,
+            key_pem_input,
+            key_passphrase_input,
+            show_add_pf: false,
+            pf_type: ForwardType::Local,
+            pf_host_id: None,
+            pf_label_input,
+            pf_bind_addr_input,
+            pf_bind_port_input,
+            pf_target_host_input,
+            pf_target_port_input,
+            show_add_snippet: false,
+            snippet_name_input,
+            snippet_category_input,
+            snippet_script_input,
+            running_snippet: None,
+            snippet_var_inputs: Vec::new(),
+            backup_path_input,
+            backup_password_input,
+            hl_name_input,
+            hl_pattern_input,
+            hl_selected_color: 0xf38ba8,
+            hl_bold: false,
+            quick_connect_open: false,
+            quick_connect_input,
+            quick_connect_query: String::new(),
+            pending_host_key: None,
+            _tofu_task: tofu_task,
+            _monitor_task: monitor_task,
+        }
+    }
+
+    pub(crate) fn set_banner(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.banner_message = Some((msg.into(), is_error));
+    }
+
+    pub(crate) fn reload_vault_data(&mut self) {
+        self.vault_initialized = self.vault.is_initialized().unwrap_or(false);
+        self.vault_status = self.vault.status();
+        if self.vault_status == VaultStatus::Unlocked {
+            self.hosts = self.vault.list_hosts().unwrap_or_default();
+            self.groups = self.vault.list_groups().unwrap_or_default();
+            self.ssh_keys = self.vault.list_ssh_keys().unwrap_or_default();
+            self.port_forwards = self.vault.list_port_forwards().unwrap_or_default();
+            self.snippets = self.vault.list_snippets().unwrap_or_default();
+            self.known_hosts = self.vault.list_known_hosts().unwrap_or_default();
+        } else {
+            self.hosts.clear();
+            self.groups.clear();
+            self.ssh_keys.clear();
+            self.port_forwards.clear();
+            self.snippets.clear();
+            self.known_hosts.clear();
+        }
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme_mode = self.theme_mode.toggle();
+        self.theme.set_mode(self.theme_mode);
+        cx.notify();
+    }
+
+    pub(crate) fn set_terminal_scheme(
+        &mut self,
+        scheme: TerminalColorScheme,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_scheme = scheme;
+        for tab in &self.tabs {
+            if let TabContent::Terminal(term_tab) = &tab.content {
+                term_tab.set_color_scheme(scheme, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn apply_terminal_prefs(
+        &mut self,
+        prefs: TerminalPrefs,
+        cx: &mut Context<Self>,
+    ) {
+        self.terminal_prefs = prefs.clone();
+        *self.local_editor.lock().unwrap_or_else(|e| e.into_inner()) = prefs.local_editor.clone();
+        if let Err(err) = self.vault.save_terminal_prefs(&prefs) {
+            self.set_banner(format!("Failed to save terminal preferences: {err}"), true);
+        }
+        for tab in &self.tabs {
+            if let TabContent::Terminal(term_tab) = &tab.content {
+                term_tab.set_prefs(prefs.clone(), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn apply_highlight_rules(
+        &mut self,
+        rules: Vec<HighlightRule>,
+        cx: &mut Context<Self>,
+    ) {
+        self.highlight_rules = rules.clone();
+        if let Err(err) = self.vault.save_highlight_rules(&rules) {
+            self.set_banner(format!("Failed to save highlight rules: {err}"), true);
+        }
+        for tab in &self.tabs {
+            if let TabContent::Terminal(term_tab) = &tab.content {
+                term_tab.set_highlight_rules(rules.clone(), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_section(&mut self, section: SidebarSection, cx: &mut Context<Self>) {
+        self.active_section = section;
+        self.active_tab_id = 0;
+        if section == SidebarSection::Hosts {
+            self.serial_ports = list_serial_ports().unwrap_or_default();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn lock_vault(&mut self, cx: &mut Context<Self>) {
+        self.vault.lock();
+        self.vault_unlocking = false;
+        self.vault_pw_autofocused = false;
+        self.reload_vault_data();
+        self.active_tab_id = 0;
+        self.set_banner("Vault locked (DEK zeroized from memory).", false);
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab & Session Launching
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn open_local_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match LocalPtyBackend::spawn(LocalPtyConfig::default()) {
+            Ok(backend) => {
+                let backend: Arc<dyn SessionBackend> = Arc::new(backend);
+                self.open_terminal_tab("Local zsh", backend, Some(window), cx);
+            }
+            Err(err) => {
+                self.set_banner(format!("Failed to spawn Local PTY: {err}"), true);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn open_terminal_tab(
+        &mut self,
+        title: impl Into<SharedString>,
+        backend: Arc<dyn SessionBackend>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let title: SharedString = title.into();
+        let tokio_handle = self.tokio_rt.handle().clone();
+        let scheme = self.terminal_scheme;
+        let prefs = self.terminal_prefs.clone();
+        let rules = self.highlight_rules.clone();
+        let term_view = cx.new(|cx| {
+            let mut view = TerminalView::new(title.clone(), backend, tokio_handle, scheme, cx);
+            view.set_prefs(prefs, cx);
+            view.set_highlight_rules(rules, cx);
+            view
+        });
+
+        if let Some(win) = window {
+            let fh = term_view.read(cx).focus_handle(cx);
+            win.focus(&fh, cx);
+        }
+
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let term_tab = TerminalTab::new(title.clone(), term_view);
+        self.tabs.push(TabItem {
+            id,
+            title,
+            closable: true,
+            content: TabContent::Terminal(term_tab),
+        });
+        self.active_tab_id = id;
+        self.last_terminal_tab_id = Some(id);
+        cx.notify();
+    }
+
+    pub(crate) fn open_ssh_terminal_tab(
+        &mut self,
+        title: impl Into<SharedString>,
+        host: Host,
+        conn: Arc<SshConnection>,
+        backend: Arc<dyn SessionBackend>,
+        cx: &mut Context<Self>,
+    ) {
+        let title: SharedString = title.into();
+        let tokio_handle = self.tokio_rt.handle().clone();
+        let scheme = self.terminal_scheme;
+        let prefs = self.terminal_prefs.clone();
+        let rules = self.highlight_rules.clone();
+        let term_view = cx.new(|cx| {
+            let mut view = TerminalView::new(title.clone(), backend, tokio_handle, scheme, cx);
+            view.set_prefs(prefs, cx);
+            view.set_highlight_rules(rules, cx);
+            view
+        });
+
+        let monitor = HostMonitor::start(conn, Duration::from_secs(3), self.tokio_rt.handle());
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let term_tab = TerminalTab::new(title.clone(), term_view).with_ssh(host, monitor);
+        self.tabs.push(TabItem {
+            id,
+            title,
+            closable: true,
+            content: TabContent::Terminal(term_tab),
+        });
+        self.active_tab_id = id;
+        self.last_terminal_tab_id = Some(id);
+        cx.notify();
+    }
+
+    pub(crate) fn open_sftp_tab(&mut self, initial_host: Option<Host>, cx: &mut Context<Self>) {
+        let title: SharedString = match &initial_host {
+            Some(h) => format!("SFTP: {}", h.label).into(),
+            None => "SFTP".into(),
+        };
+        let vault = self.vault.clone();
+        let tokio_handle = self.tokio_rt.handle().clone();
+        let verifier = self.host_key_verifier.clone();
+        let ssh_pool = self.ssh_pool.clone();
+        let theme = self.theme.clone();
+        let local_editor = self.local_editor.clone();
+
+        let sftp_view = cx.new(|cx| {
+            SftpTabView::new(
+                vault,
+                tokio_handle,
+                verifier,
+                ssh_pool,
+                theme,
+                local_editor,
+                initial_host,
+                cx,
+            )
+        });
+
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(TabItem {
+            id,
+            title,
+            closable: true,
+            content: TabContent::Sftp(sftp_view),
+        });
+        self.active_tab_id = id;
+        cx.notify();
+    }
+
+    pub(crate) fn connect_host(&mut self, host: Host, cx: &mut Context<Self>) {
+        let label = host.label.clone();
+        let host_id_str = host.id.to_string();
+        let login_scripts = host.extra_config.login_scripts.clone();
+
+        match host.protocol {
+            Protocol::Local => match LocalPtyBackend::spawn(LocalPtyConfig::default()) {
+                Ok(backend) => {
+                    let _ = self.vault.touch_host_connected(&host_id_str);
+                    self.open_terminal_tab(label, Arc::new(backend), None, cx);
+                }
+                Err(err) => {
+                    self.set_banner(format!("Local PTY error: {err}"), true);
+                    cx.notify();
+                }
+            },
+            Protocol::Ssh => {
+                let cfg = match build_ssh_config_for_host(
+                    &host,
+                    &self.vault,
+                    self.host_key_verifier.clone(),
+                ) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        self.set_banner(err, true);
+                        cx.notify();
+                        return;
+                    }
+                };
+                self.set_banner(format!("Connecting SSH to {label}..."), false);
+                cx.notify();
+
+                let vault = self.vault.clone();
+                let ssh_pool = self.ssh_pool.clone();
+                let host_id = host.id;
+                let host_clone = host.clone();
+                let (tx, rx) = flume::bounded(1);
+                self.tokio_rt.spawn(async move {
+                    let res = async {
+                        let conn = ssh_pool
+                            .get_or_connect(host_id, cfg)
+                            .await
+                            .map_err(|e| format!("SSH connect failed: {e}"))?;
+                        let shell = conn
+                            .open_shell(80, 24)
+                            .await
+                            .map_err(|e| format!("SSH shell failed: {e}"))?;
+                        let _ = vault.touch_host_connected(&host_id_str);
+                        Ok::<(Arc<SshConnection>, Arc<dyn SessionBackend>), String>((
+                            conn,
+                            Arc::new(shell),
+                        ))
+                    }
+                    .await;
+                    let _ = tx.send(res);
+                });
+
+                cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                    if let Ok(result) = rx.recv_async().await {
+                        let _ = this.update(cx, |shell, cx| match result {
+                            Ok((conn, backend)) => {
+                                shell.banner_message = None;
+                                let backend = if !login_scripts.is_empty() {
+                                    LoginScriptBackend::wrap(
+                                        backend,
+                                        login_scripts,
+                                        shell.tokio_rt.handle(),
+                                    )
+                                } else {
+                                    backend
+                                };
+                                shell.open_ssh_terminal_tab(label, host_clone, conn, backend, cx);
+                            }
+                            Err(err) => {
+                                shell.set_banner(err, true);
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+            Protocol::Mosh => {
+                let hostname = host.hostname.clone().unwrap_or_default();
+                let params = MoshCliParams {
+                    host: hostname,
+                    user: host.username.clone(),
+                    ssh_port: host.port,
+                    port_range: host.extra_config.mosh_port_range.clone(),
+                    cols: 80,
+                    rows: 24,
+                };
+                match MoshBackend::spawn_cli(params) {
+                    Ok(backend) => {
+                        let _ = self.vault.touch_host_connected(&host_id_str);
+                        let backend: Arc<dyn SessionBackend> = Arc::new(backend);
+                        let backend = if !login_scripts.is_empty() {
+                            LoginScriptBackend::wrap(
+                                backend,
+                                login_scripts,
+                                self.tokio_rt.handle(),
+                            )
+                        } else {
+                            backend
+                        };
+                        self.open_terminal_tab(label, backend, None, cx);
+                    }
+                    Err(err) => {
+                        self.set_banner(format!("Mosh failed: {err}"), true);
+                        cx.notify();
+                    }
+                }
+            }
+            Protocol::Serial => {
+                let device = host.hostname.clone().unwrap_or_default();
+                let mut cfg = SerialConfig::new(device);
+                if let Some(baud) = host.extra_config.serial_baud_rate {
+                    cfg.baud_rate = baud;
+                }
+                self.set_banner(format!("Opening Serial port {label}..."), false);
+                cx.notify();
+
+                let vault = self.vault.clone();
+                let (tx, rx) = flume::bounded(1);
+                self.tokio_rt.spawn(async move {
+                    let res = SerialBackend::open(cfg)
+                        .await
+                        .map(|b| {
+                            let _ = vault.touch_host_connected(&host_id_str);
+                            Arc::new(b) as Arc<dyn SessionBackend>
+                        })
+                        .map_err(|e| format!("Serial open failed: {e}"));
+                    let _ = tx.send(res);
+                });
+
+                cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                    if let Ok(result) = rx.recv_async().await {
+                        let _ = this.update(cx, |shell, cx| match result {
+                            Ok(backend) => {
+                                shell.banner_message = None;
+                                let backend = if !login_scripts.is_empty() {
+                                    LoginScriptBackend::wrap(
+                                        backend,
+                                        login_scripts,
+                                        shell.tokio_rt.handle(),
+                                    )
+                                } else {
+                                    backend
+                                };
+                                shell.open_terminal_tab(label, backend, None, cx);
+                            }
+                            Err(err) => {
+                                shell.set_banner(err, true);
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+            Protocol::Telnet => {
+                let hostname = host.hostname.clone().unwrap_or_default();
+                let port = host.port.unwrap_or(23);
+                let cfg = TelnetConfig::new(hostname, port);
+                self.set_banner(format!("Connecting Telnet to {label}..."), false);
+                cx.notify();
+
+                let vault = self.vault.clone();
+                let (tx, rx) = flume::bounded(1);
+                self.tokio_rt.spawn(async move {
+                    let res = TelnetBackend::connect(cfg)
+                        .await
+                        .map(|b| {
+                            let _ = vault.touch_host_connected(&host_id_str);
+                            Arc::new(b) as Arc<dyn SessionBackend>
+                        })
+                        .map_err(|e| format!("Telnet connect failed: {e}"));
+                    let _ = tx.send(res);
+                });
+
+                cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                    if let Ok(result) = rx.recv_async().await {
+                        let _ = this.update(cx, |shell, cx| match result {
+                            Ok(backend) => {
+                                shell.banner_message = None;
+                                let backend = if !login_scripts.is_empty() {
+                                    LoginScriptBackend::wrap(
+                                        backend,
+                                        login_scripts,
+                                        shell.tokio_rt.handle(),
+                                    )
+                                } else {
+                                    backend
+                                };
+                                shell.open_terminal_tab(label, backend, None, cx);
+                            }
+                            Err(err) => {
+                                shell.set_banner(err, true);
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub(crate) fn quick_connect_ssh(&mut self, target: QuickConnectTarget, cx: &mut Context<Self>) {
+        let label = target.display_label();
+        let cfg = SshConnectConfig::new(
+            target.hostname,
+            target.port,
+            target.username,
+            SshAuth::Agent,
+        )
+        .with_host_key_verifier(self.host_key_verifier.clone());
+
+        self.set_banner(format!("Quick SSH connecting to {label} (via SSH Agent)..."), false);
+        cx.notify();
+
+        let (tx, rx) = flume::bounded(1);
+        self.tokio_rt.spawn(async move {
+            let res = async {
+                let conn = SshConnection::connect(cfg)
+                    .await
+                    .map_err(|e| format!("Quick SSH failed: {e}"))?;
+                let shell = conn
+                    .open_shell(80, 24)
+                    .await
+                    .map_err(|e| format!("SSH shell failed: {e}"))?;
+                Ok::<Arc<dyn SessionBackend>, String>(Arc::new(shell))
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Ok(result) = rx.recv_async().await {
+                let _ = this.update(cx, |shell, cx| match result {
+                    Ok(backend) => {
+                        shell.banner_message = None;
+                        shell.open_terminal_tab(label, backend, None, cx);
+                    }
+                    Err(err) => {
+                        shell.set_banner(err, true);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_tab(&mut self, tab_id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab_id = tab_id;
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+            if let TabContent::Terminal(term_tab) = &tab.content {
+                self.last_terminal_tab_id = Some(tab_id);
+                if let Some(view) = term_tab.active_view() {
+                    let fh = view.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_tab(&mut self, tab_id: usize, cx: &mut Context<Self>) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id && t.closable) else {
+            return;
+        };
+        let removed = self.tabs.remove(pos);
+        if let TabContent::Terminal(term_tab) = removed.content {
+            term_tab.close_all(cx);
+        }
+        if self.last_terminal_tab_id == Some(tab_id) {
+            self.last_terminal_tab_id = self
+                .tabs
+                .iter()
+                .rev()
+                .find(|t| matches!(t.content, TabContent::Terminal(_)))
+                .map(|t| t.id);
+        }
+        if self.active_tab_id == tab_id {
+            let next_pos = pos.saturating_sub(1);
+            self.active_tab_id = self.tabs[next_pos].id;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        self.close_tab(self.active_tab_id, cx);
+    }
+
+    // -------------------------------------------------------------------------
+    // Split Panes & Broadcast Input
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn split_active_terminal(
+        &mut self,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_id = self.active_tab_id;
+        let active_ssh_host = self.tabs.iter().find_map(|t| {
+            if t.id == active_id {
+                if let TabContent::Terminal(tt) = &t.content {
+                    return Some(tt.ssh_host.clone());
+                }
+            }
+            None
+        });
+
+        let Some(ssh_host_opt) = active_ssh_host else {
+            // If not on a terminal tab, open a new Local terminal tab first.
+            self.open_local_terminal(window, cx);
+            return;
+        };
+
+        if let Some(host) = ssh_host_opt {
+            let label = host.label.clone();
+            let host_id = host.id;
+            let login_scripts = host.extra_config.login_scripts.clone();
+            let cfg = match build_ssh_config_for_host(
+                &host,
+                &self.vault,
+                self.host_key_verifier.clone(),
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.set_banner(err, true);
+                    cx.notify();
+                    return;
+                }
+            };
+
+            let ssh_pool = self.ssh_pool.clone();
+            let (tx, rx) = flume::bounded(1);
+            self.tokio_rt.spawn(async move {
+                let res = async {
+                    let conn = ssh_pool
+                        .get_or_connect(host_id, cfg)
+                        .await
+                        .map_err(|e| format!("SSH split connect failed: {e}"))?;
+                    let shell = conn
+                        .open_shell(80, 24)
+                        .await
+                        .map_err(|e| format!("SSH split shell failed: {e}"))?;
+                    Ok::<Arc<dyn SessionBackend>, String>(Arc::new(shell))
+                }
+                .await;
+                let _ = tx.send(res);
+            });
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                if let Ok(result) = rx.recv_async().await {
+                    let _ = this.update(cx, |shell, cx| match result {
+                        Ok(backend) => {
+                            let backend = if !login_scripts.is_empty() {
+                                LoginScriptBackend::wrap(
+                                    backend,
+                                    login_scripts,
+                                    shell.tokio_rt.handle(),
+                                )
+                            } else {
+                                backend
+                            };
+                            let tokio_handle = shell.tokio_rt.handle().clone();
+                            let scheme = shell.terminal_scheme;
+                            let prefs = shell.terminal_prefs.clone();
+                            let rules = shell.highlight_rules.clone();
+                            let title: SharedString = label.into();
+                            let new_view = cx.new(|cx| {
+                                let mut view = TerminalView::new(
+                                    title.clone(),
+                                    backend,
+                                    tokio_handle,
+                                    scheme,
+                                    cx,
+                                );
+                                view.set_prefs(prefs, cx);
+                                view.set_highlight_rules(rules, cx);
+                                view
+                            });
+                            if let Some(tab) = shell.tabs.iter_mut().find(|t| t.id == active_id) {
+                                if let TabContent::Terminal(term_tab) = &mut tab.content {
+                                    term_tab.split_active(axis, title, new_view);
+                                }
+                            }
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            shell.set_banner(err, true);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+
+        let backend = match LocalPtyBackend::spawn(LocalPtyConfig::default()) {
+            Ok(b) => Arc::new(b) as Arc<dyn SessionBackend>,
+            Err(err) => {
+                self.set_banner(format!("Failed to split pane: {err}"), true);
+                cx.notify();
+                return;
+            }
+        };
+
+        let tokio_handle = self.tokio_rt.handle().clone();
+        let scheme = self.terminal_scheme;
+        let prefs = self.terminal_prefs.clone();
+        let rules = self.highlight_rules.clone();
+        let title: SharedString = "Local zsh".into();
+        let new_view = cx.new(|cx| {
+            let mut view = TerminalView::new(title.clone(), backend, tokio_handle, scheme, cx);
+            view.set_prefs(prefs, cx);
+            view.set_highlight_rules(rules, cx);
+            view
+        });
+        let fh = new_view.read(cx).focus_handle(cx);
+
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active_id) {
+            if let TabContent::Terminal(term_tab) = &mut tab.content {
+                term_tab.split_active(axis, title, new_view);
+            }
+        }
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_tab_monitor(&mut self, tab_id: usize, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let TabContent::Terminal(term_tab) = &mut tab.content {
+                term_tab.toggle_monitor();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn reconnect_ssh_tab(&mut self, tab_id: usize, cx: &mut Context<Self>) {
+        let host = self.tabs.iter().find_map(|t| {
+            if t.id == tab_id {
+                if let TabContent::Terminal(tt) = &t.content {
+                    return tt.ssh_host.clone();
+                }
+            }
+            None
+        });
+        let Some(host) = host else {
+            return;
+        };
+
+        let label = host.label.clone();
+        let host_id = host.id;
+        let host_id_str = host.id.to_string();
+        let login_scripts = host.extra_config.login_scripts.clone();
+
+        self.ssh_pool.invalidate(host_id);
+
+        let cfg = match build_ssh_config_for_host(
+            &host,
+            &self.vault,
+            self.host_key_verifier.clone(),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                self.set_banner(err, true);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.set_banner(format!("Reconnecting SSH to {label}..."), false);
+        cx.notify();
+
+        let vault = self.vault.clone();
+        let ssh_pool = self.ssh_pool.clone();
+        let host_clone = host.clone();
+        let (tx, rx) = flume::bounded(1);
+        self.tokio_rt.spawn(async move {
+            let res = async {
+                let conn = ssh_pool
+                    .get_or_connect(host_id, cfg)
+                    .await
+                    .map_err(|e| format!("SSH reconnect failed: {e}"))?;
+                let shell = conn
+                    .open_shell(80, 24)
+                    .await
+                    .map_err(|e| format!("SSH shell failed: {e}"))?;
+                let _ = vault.touch_host_connected(&host_id_str);
+                Ok::<(Arc<SshConnection>, Arc<dyn SessionBackend>), String>((
+                    conn,
+                    Arc::new(shell),
+                ))
+            }
+            .await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Ok(result) = rx.recv_async().await {
+                let _ = this.update(cx, |shell, cx| match result {
+                    Ok((conn, backend)) => {
+                        shell.banner_message = None;
+                        let backend = if !login_scripts.is_empty() {
+                            LoginScriptBackend::wrap(
+                                backend,
+                                login_scripts,
+                                shell.tokio_rt.handle(),
+                            )
+                        } else {
+                            backend
+                        };
+                        let tokio_handle = shell.tokio_rt.handle().clone();
+                        let scheme = shell.terminal_scheme;
+                        let prefs = shell.terminal_prefs.clone();
+                        let rules = shell.highlight_rules.clone();
+                        let title: SharedString = label.clone().into();
+                        let new_view = cx.new(|cx| {
+                            let mut view = TerminalView::new(
+                                title.clone(),
+                                backend,
+                                tokio_handle,
+                                scheme,
+                                cx,
+                            );
+                            view.set_prefs(prefs, cx);
+                            view.set_highlight_rules(rules, cx);
+                            view
+                        });
+
+                        let monitor = HostMonitor::start(
+                            conn,
+                            Duration::from_secs(3),
+                            shell.tokio_rt.handle(),
+                        );
+
+                        if let Some(tab) = shell.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            if let TabContent::Terminal(term_tab) = &mut tab.content {
+                                term_tab.replace_active_pane(title, new_view, cx);
+                                term_tab.host_monitor = Some(monitor);
+                                cx.notify();
+                                return;
+                            }
+                        }
+
+                        // Fallback if the tab was closed while reconnecting.
+                        let id = shell.next_tab_id;
+                        shell.next_tab_id += 1;
+                        let term_tab =
+                            TerminalTab::new(title.clone(), new_view).with_ssh(host_clone, monitor);
+                        shell.tabs.push(TabItem {
+                            id,
+                            title,
+                            closable: true,
+                            content: TabContent::Terminal(term_tab),
+                        });
+                        shell.active_tab_id = id;
+                        shell.last_terminal_tab_id = Some(id);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        shell.set_banner(err, true);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_pane(
+        &mut self,
+        tab_id: usize,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let TabContent::Terminal(term_tab) = &mut tab.content {
+                term_tab.set_active_pane(pane_id);
+                if let Some(view) = term_tab.active_view() {
+                    let fh = view.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_pane(&mut self, tab_id: usize, pane_id: PaneId, cx: &mut Context<Self>) {
+        let mut should_close_tab = false;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let TabContent::Terminal(term_tab) = &mut tab.content {
+                should_close_tab = term_tab.close_pane(pane_id, cx);
+            }
+        }
+        if should_close_tab {
+            self.close_tab(tab_id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_broadcast(&mut self, cx: &mut Context<Self>) {
+        let active_id = self.active_tab_id;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active_id) {
+            if let TabContent::Terminal(term_tab) = &mut tab.content {
+                term_tab.toggle_broadcast();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn send_snippet_to_terminal(&mut self, rendered: String, cx: &mut Context<Self>) {
+        let target_tab_id = self
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active_tab_id && matches!(t.content, TabContent::Terminal(_)))
+            .map(|t| t.id)
+            .or(self.last_terminal_tab_id);
+
+        let Some(tab_id) = target_tab_id else {
+            self.set_banner(
+                "No open terminal tab. Open a terminal (Cmd+T) to run snippets.",
+                true,
+            );
+            cx.notify();
+            return;
+        };
+
+        let mut payload = rendered;
+        if !payload.ends_with('\n') {
+            payload.push('\n');
+        }
+
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
+            if let TabContent::Terminal(term_tab) = &tab.content {
+                term_tab.send_to_targets(payload.into_bytes(), cx);
+                self.active_tab_id = tab_id;
+                cx.notify();
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Quick Connect Modal (Cmd+K)
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn toggle_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_connect_open = !self.quick_connect_open;
+        if self.quick_connect_open {
+            self.quick_connect_query.clear();
+            self.quick_connect_input.update(cx, |inp, cx| inp.clear(cx));
+            let fh = self.quick_connect_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn execute_palette_item(
+        &mut self,
+        item: PaletteItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.quick_connect_open = false;
+        match item {
+            PaletteItem::QuickSsh(target) => self.quick_connect_ssh(target, cx),
+            PaletteItem::Host(host) => self.connect_host(host, cx),
+            PaletteItem::Snippet(snippet) => {
+                let vars = snippet.extract_variables();
+                if vars.is_empty() {
+                    self.send_snippet_to_terminal(snippet.script, cx);
+                } else {
+                    self.start_snippet_var_prompt(snippet, cx);
+                    self.active_section = SidebarSection::Snippets;
+                    self.active_tab_id = 0;
+                }
+            }
+            PaletteItem::NewLocalTerminal => self.open_local_terminal(window, cx),
+            PaletteItem::NewSftpTab => self.open_sftp_tab(None, cx),
+            PaletteItem::LockVault => self.lock_vault(cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn execute_top_palette_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = build_palette_items(&self.quick_connect_query, &self.hosts, &self.snippets);
+        if let Some(first) = items.into_iter().next() {
+            self.execute_palette_item(first, window, cx);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // TOFU Host Key Verification Modal
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn resolve_host_key(&mut self, decision: HostKeyDecision, cx: &mut Context<Self>) {
+        if let Some(req) = self.pending_host_key.take() {
+            let _ = req.respond.send(decision);
+            if decision == HostKeyDecision::AcceptAndTrust {
+                // Reload known hosts list after VaultHostKeyVerifier persists it.
+                let vault = self.vault.clone();
+                cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(120))
+                        .await;
+                    let _ = this.update(cx, |shell, cx| {
+                        if vault.status() == VaultStatus::Unlocked {
+                            shell.known_hosts = vault.list_known_hosts().unwrap_or_default();
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            cx.notify();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Chrome Rendering (Titlebar, Sidebar, Statusbar, Modals)
+    // -------------------------------------------------------------------------
+
+    fn render_titlebar(&self, palette: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(38.0))
+            .w_full()
+            .pl(px(78.0)) // Clear native macOS traffic lights
+            .pr(px(12.0))
+            .gap(px(6.0))
+            .bg(palette.titlebar)
+            .border_b_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .id("toggle-sidebar-btn")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .hover(|style| style.bg(palette.hover).text_color(palette.text))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+                    .child(if self.sidebar_open { "◧" } else { "▢" }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_1()
+                    .overflow_hidden()
+                    .children(self.tabs.iter().map(|tab| {
+                        let tab_id = tab.id;
+                        let is_active = self.active_tab_id == tab_id;
+                        let closable = tab.closable;
+                        let is_broadcast = matches!(
+                            &tab.content,
+                            TabContent::Terminal(t) if t.broadcast_input
+                        );
+
+                        div()
+                            .id(("tab", tab_id))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .text_xs()
+                            .bg(if is_active {
+                                palette.tab_active
+                            } else {
+                                palette.titlebar
+                            })
+                            .border_1()
+                            .border_color(if is_broadcast {
+                                palette.warning
+                            } else if is_active {
+                                palette.border
+                            } else {
+                                palette.titlebar
+                            })
+                            .text_color(if is_active {
+                                palette.text
+                            } else {
+                                palette.text_muted
+                            })
+                            .hover(|style| style.bg(palette.hover).text_color(palette.text))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_tab(tab_id, window, cx);
+                            }))
+                            .child(tab.title.clone())
+                            .when(closable, |el| {
+                                el.child(
+                                    div()
+                                        .id(("close-tab", tab_id))
+                                        .px(px(3.0))
+                                        .rounded(px(3.0))
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .hover(|style| {
+                                            style.bg(palette.border).text_color(palette.text)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.close_tab(tab_id, cx);
+                                        }))
+                                        .child("×"),
+                                )
+                            })
+                    }))
+                    .child(
+                        div()
+                            .id("new-tab-btn")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .text_sm()
+                            .text_color(palette.text_muted)
+                            .hover(|style| style.bg(palette.hover).text_color(palette.text))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_local_terminal(window, cx);
+                            }))
+                            .child("+"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("quick-connect-btn")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_quick_connect(window, cx);
+                    }))
+                    .child("Quick Connect  ⌘K"),
+            )
+    }
+
+    fn render_sidebar(&self, palette: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_locked = self.vault_status == VaultStatus::Locked;
+        let mut primary_items = Vec::with_capacity(SidebarSection::PRIMARY.len());
+        for section in SidebarSection::PRIMARY {
+            primary_items.push(self.render_sidebar_item(section, palette, cx));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(205.0))
+            .h_full()
+            .bg(palette.sidebar)
+            .border_r_1()
+            .border_color(palette.border)
+            .p(px(10.0))
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .children(primary_items),
+            )
+            .child(div().h(px(1.0)).w_full().bg(palette.border).my(px(4.0)))
+            .child(self.render_sidebar_item(SidebarSection::Settings, palette, cx))
+            .child(
+                div()
+                    .id("sidebar-theme-toggle")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .hover(|style| style.bg(palette.hover).text_color(palette.text))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
+                    .child("Theme")
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.accent)
+                            .child(self.theme_mode.label()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-lock-vault")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .text_sm()
+                    .text_color(if is_locked {
+                        palette.danger
+                    } else {
+                        palette.text_muted
+                    })
+                    .hover(|style| style.bg(palette.hover).text_color(palette.text))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.vault_status == VaultStatus::Unlocked {
+                            this.lock_vault(cx);
+                        } else {
+                            this.active_tab_id = 0;
+                            cx.notify();
+                        }
+                    }))
+                    .child(if is_locked {
+                        "Vault Locked"
+                    } else {
+                        "Lock Vault"
+                    }),
+            )
+    }
+
+    fn render_sidebar_item(
+        &self,
+        section: SidebarSection,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let is_active = self.active_tab_id == 0 && self.active_section == section;
+
+        div()
+            .id(("sidebar", section as usize))
+            .flex()
+            .flex_row()
+            .items_center()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .text_sm()
+            .bg(if is_active {
+                palette.accent_soft
+            } else {
+                palette.sidebar
+            })
+            .text_color(if is_active {
+                palette.accent
+            } else {
+                palette.text_muted
+            })
+            .hover(|style| style.bg(palette.hover).text_color(palette.text))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_section(section, cx);
+            }))
+            .child(section.label())
+    }
+
+    fn render_content(&self, palette: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active_tab_id)
+            .unwrap_or(&self.tabs[0]);
+
+        let container = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .overflow_hidden()
+            .bg(palette.bg);
+
+        match &active_tab.content {
+            TabContent::Vault => {
+                if self.vault_status == VaultStatus::Locked {
+                    container.child(self.render_vault_lock_screen(palette, cx))
+                } else {
+                    container
+                        .when_some(self.banner_message.clone(), |el, (msg, is_err)| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(16.0))
+                                    .py(px(7.0))
+                                    .bg(if is_err {
+                                        palette.danger_soft
+                                    } else {
+                                        palette.accent_soft
+                                    })
+                                    .border_b_1()
+                                    .border_color(palette.border)
+                                    .text_xs()
+                                    .text_color(if is_err {
+                                        palette.danger
+                                    } else {
+                                        palette.accent
+                                    })
+                                    .child(msg)
+                                    .child(
+                                        div()
+                                            .id("dismiss-banner")
+                                            .px(px(6.0))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.banner_message = None;
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    ),
+                            )
+                        })
+                        .child(self.render_vault_section(palette, cx))
+                }
+            }
+            TabContent::Terminal(term_tab) => {
+                let tab_id = active_tab.id;
+                let broadcast = term_tab.broadcast_input;
+                let weak_sel = cx.entity().downgrade();
+                let weak_close = cx.entity().downgrade();
+
+                let on_select = move |pane_id: PaneId, window: &mut Window, cx: &mut App| {
+                    let _ = weak_sel.update(cx, |shell, cx| {
+                        shell.select_pane(tab_id, pane_id, window, cx);
+                    });
+                };
+                let on_close = move |pane_id: PaneId, _window: &mut Window, cx: &mut App| {
+                    let _ = weak_close.update(cx, |shell, cx| {
+                        shell.close_pane(tab_id, pane_id, cx);
+                    });
+                };
+
+                let tree_el = term_tab.render_node(
+                    &term_tab.root,
+                    tab_id,
+                    palette,
+                    &on_select,
+                    &on_close,
+                );
+
+                let ssh_monitor_bar = term_tab.ssh_host.as_ref().map(|host| {
+                    let show_monitor = term_tab.show_monitor;
+                    let summary = if show_monitor {
+                        term_tab
+                            .host_monitor
+                            .as_ref()
+                            .and_then(|m| m.latest())
+                            .map(|m| m.format_summary())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Collecting host metrics...".to_string())
+                    } else {
+                        "Host monitor paused".to_string()
+                    };
+                    let host_badge = format!(
+                        "{} ({})",
+                        host.label,
+                        host.hostname.as_deref().unwrap_or("")
+                    );
+
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .h(px(28.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .bg(palette.surface)
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .text_xs()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(palette.accent_soft)
+                                        .text_color(palette.accent)
+                                        .child(host_badge),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(SharedString::from("Menlo"))
+                                        .text_color(if show_monitor {
+                                            palette.text
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .child(summary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(("ssh-monitor-toggle", tab_id))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(if show_monitor {
+                                            palette.accent_soft
+                                        } else {
+                                            palette.bg
+                                        })
+                                        .border_1()
+                                        .border_color(if show_monitor {
+                                            palette.accent
+                                        } else {
+                                            palette.border
+                                        })
+                                        .text_color(if show_monitor {
+                                            palette.accent
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_tab_monitor(tab_id, cx);
+                                        }))
+                                        .child(if show_monitor {
+                                            "Monitor On"
+                                        } else {
+                                            "Monitor Off"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("ssh-reconnect-btn", tab_id))
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(palette.bg)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .text_color(palette.text)
+                                        .hover(|s| s.bg(palette.hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.reconnect_ssh_tab(tab_id, cx);
+                                        }))
+                                        .child("Reconnect"),
+                                ),
+                        )
+                });
+
+                container.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .size_full()
+                        .overflow_hidden()
+                        .when_some(ssh_monitor_bar, |el, bar| el.child(bar))
+                        .when(broadcast, |el| {
+                            el.capture_key_down(cx.listener(
+                                move |this, event: &KeyDownEvent, _window, cx| {
+                                    if let Some(bytes) =
+                                        keystroke_to_bytes(&event.keystroke, false)
+                                    {
+                                        if let Some(tab) =
+                                            this.tabs.iter().find(|t| t.id == tab_id)
+                                        {
+                                            if let TabContent::Terminal(tt) = &tab.content {
+                                                if tt.broadcast_input {
+                                                    tt.send_to_targets(bytes, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                            ))
+                        })
+                        .child(tree_el),
+                )
+            }
+            TabContent::Sftp(sftp_view) => container.child(sftp_view.clone()),
+        }
+    }
+
+    fn render_statusbar(&self, palette: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tunnels = self
+            .forward_manager
+            .list()
+            .into_iter()
+            .filter(|t| t.status == TunnelStatus::Active)
+            .count();
+
+        let active_tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active_tab_id)
+            .unwrap_or(&self.tabs[0]);
+
+        let (pane_info, is_terminal, broadcast_on) = match &active_tab.content {
+            TabContent::Terminal(tt) => (
+                format!("Panes: {}", tt.pane_count()),
+                true,
+                tt.broadcast_input,
+            ),
+            TabContent::Sftp(_) => ("Dual-Pane SFTP".to_string(), false, false),
+            TabContent::Vault => (
+                format!("Section: {}", self.active_section.label()),
+                false,
+                false,
+            ),
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(px(24.0))
+            .w_full()
+            .px(px(12.0))
+            .bg(palette.titlebar)
+            .border_t_1()
+            .border_color(palette.border)
+            .text_xs()
+            .text_color(palette.text_muted)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(format!("Vault: {:?}", self.vault_status))
+                    .child(pane_info)
+                    .when(is_terminal, |el| {
+                        el.child(
+                            div()
+                                .id("status-broadcast-toggle")
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(if broadcast_on {
+                                    palette.warning
+                                } else {
+                                    palette.surface
+                                })
+                                .text_color(if broadcast_on {
+                                    gpui::rgb(0x111318).into()
+                                } else {
+                                    palette.text_muted
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_broadcast(cx);
+                                }))
+                                .child(if broadcast_on {
+                                    "Broadcast: ON"
+                                } else {
+                                    "Broadcast: OFF"
+                                }),
+                        )
+                    })
+                    .child(format!("SSH Pool: {}", self.ssh_pool.active_count()))
+                    .child(format!("Tunnels: {active_tunnels}")),
+            )
+            .child(format!(
+                "Theme: {}  •  Terminal: {}  •  UTF-8",
+                self.theme_mode.label(),
+                self.terminal_scheme.label()
+            ))
+    }
+
+    fn render_quick_connect_modal(
+        &self,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let items = build_palette_items(&self.quick_connect_query, &self.hosts, &self.snippets);
+
+        div()
+            .id("quick-connect-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(72.0))
+            .bg(gpui::rgba(0x00000088))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.quick_connect_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("quick-connect-card")
+                    .flex()
+                    .flex_col()
+                    .w(px(560.0))
+                    .max_h(px(420.0))
+                    .rounded(px(10.0))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(self.quick_connect_input.clone())
+                    .child(
+                        div()
+                            .id("quick-connect-results")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .gap(px(3.0))
+                            .children(items.into_iter().take(12).enumerate().map(|(idx, item)| {
+                                let title = item.title();
+                                let subtitle = item.subtitle();
+                                let badge = item.badge();
+                                div()
+                                    .id(("qc-item", idx))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(if idx == 0 {
+                                        palette.accent_soft
+                                    } else {
+                                        palette.bg
+                                    })
+                                    .hover(|s| s.bg(palette.hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.execute_palette_item(item.clone(), window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(palette.text)
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .child(subtitle),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(palette.surface)
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .text_xs()
+                                            .text_color(palette.accent)
+                                            .child(badge),
+                                    )
+                            })),
+                    ),
+            )
+    }
+
+    fn render_tofu_modal(
+        &self,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let req = self.pending_host_key.as_ref()?;
+        let ch = &req.challenge;
+        let is_changed = ch.previous_fingerprint.is_some();
+
+        Some(
+            div()
+                .id("tofu-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgba(0x00000099))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(500.0))
+                        .p(px(20.0))
+                        .gap(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(if is_changed {
+                            palette.danger
+                        } else {
+                            palette.border
+                        })
+                        .child(
+                            div()
+                                .text_lg()
+                                .text_color(if is_changed {
+                                    palette.danger
+                                } else {
+                                    palette.text
+                                })
+                                .child(if is_changed {
+                                    "⚠ WARNING: REMOTE HOST KEY CHANGED!"
+                                } else {
+                                    "Verify Unknown SSH Host Key"
+                                }),
+                        )
+                        .when(is_changed, |el| {
+                            el.child(
+                                div()
+                                    .p(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(palette.danger_soft)
+                                    .text_xs()
+                                    .text_color(palette.danger)
+                                    .child(format!(
+                                        "Possible Man-in-the-Middle attack! Previously trusted fingerprint: {}",
+                                        ch.previous_fingerprint.as_deref().unwrap_or("")
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .p(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(palette.bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_xs()
+                                .child(format!("Host: {}:{}", ch.hostname, ch.port))
+                                .child(format!("Key Type: {}", ch.key_type))
+                                .child(format!("Fingerprint: {}", ch.fingerprint)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("tofu-reject")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.danger_soft)
+                                        .text_xs()
+                                        .text_color(palette.danger)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.resolve_host_key(HostKeyDecision::Reject, cx);
+                                        }))
+                                        .child("Reject"),
+                                )
+                                .child(
+                                    div()
+                                        .id("tofu-accept-once")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.bg)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .text_xs()
+                                        .text_color(palette.text)
+                                        .hover(|s| s.bg(palette.hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.resolve_host_key(HostKeyDecision::AcceptOnce, cx);
+                                        }))
+                                        .child("Accept Once"),
+                                )
+                                .child(
+                                    div()
+                                        .id("tofu-trust-save")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.accent)
+                                        .text_xs()
+                                        .text_color(gpui::rgb(0xffffff))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.resolve_host_key(
+                                                HostKeyDecision::AcceptAndTrust,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Trust & Save"),
+                                ),
+                        ),
+                ),
+        )
+    }
+}
+
+impl Focusable for AppShell {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for AppShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.vault_pw_autofocused && self.vault_status == VaultStatus::Locked {
+            self.vault_pw_autofocused = true;
+            let pw_input = self.vault_pw_input.clone();
+            window.defer(cx, move |window, cx| {
+                let handle = pw_input.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+        }
+
+        let palette = ThemePalette::for_mode(self.theme_mode);
+
+        div()
+            .relative()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                this.open_local_terminal(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
+                this.close_active_tab(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
+                this.toggle_theme(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitHorizontal, window, cx| {
+                this.split_active_terminal(SplitAxis::Horizontal, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitVertical, window, cx| {
+                this.split_active_terminal(SplitAxis::Vertical, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleQuickConnect, window, cx| {
+                this.toggle_quick_connect(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBroadcast, _, cx| {
+                this.toggle_broadcast(cx);
+            }))
+            .on_action(cx.listener(|this, _: &LockVault, _, cx| {
+                this.lock_vault(cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewSftpTab, _, cx| {
+                this.open_sftp_tab(None, cx);
+            }))
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(palette.bg)
+            .text_color(palette.text)
+            .child(self.render_titlebar(palette, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .when(self.sidebar_open, |el| {
+                        el.child(self.render_sidebar(palette, cx))
+                    })
+                    .child(self.render_content(palette, cx)),
+            )
+            .child(self.render_statusbar(palette, cx))
+            .when(self.quick_connect_open, |el| {
+                el.child(self.render_quick_connect_modal(palette, cx))
+            })
+            .when_some(self.render_tofu_modal(palette, cx), |el, modal| {
+                el.child(modal)
+            })
+    }
+}
