@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,9 +27,45 @@ use crate::osc133::CommandStatus;
 use crate::theme::TerminalColorScheme;
 
 const DEFAULT_FONT_FAMILY: &str = "Menlo";
-const DEFAULT_FONT_SIZE: f32 = 13.0;
+pub const MIN_FONT_SIZE: f32 = 9.0;
+pub const MAX_FONT_SIZE: f32 = 28.0;
+pub const DEFAULT_FONT_SIZE: f32 = 13.5;
 const LINE_HEIGHT_MULTIPLIER: f32 = 1.35;
 const TERMINAL_PADDING: f32 = 8.0;
+
+/// Clamp a terminal font size in pixels to the supported range (`9.0..=28.0`).
+pub fn clamp_font_size(size: f32) -> f32 {
+    if size.is_nan() {
+        DEFAULT_FONT_SIZE
+    } else {
+        size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+    }
+}
+
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Return `true` if `text` represents a multi-line paste that should trigger a confirmation guard.
+pub fn is_multiline_paste(text: &str) -> bool {
+    let normalized = normalize_newlines(text);
+    let non_empty_lines = normalized
+        .split('\n')
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    non_empty_lines >= 2 || normalized.trim().contains('\n')
+}
+
+/// Build a bounded preview of a multi-line paste: `(total_lines, preview_joined_by_newline, remaining_hidden_lines)`.
+pub fn multiline_paste_preview(text: &str, max_lines: usize) -> (usize, String, usize) {
+    let normalized = normalize_newlines(text);
+    let lines: Vec<&str> = normalized.lines().collect();
+    let total = lines.len();
+    let shown = total.min(max_lines);
+    let preview = lines[..shown].join("\n");
+    let remaining = total.saturating_sub(shown);
+    (total, preview, remaining)
+}
 
 enum UiUpdate {
     Redraw,
@@ -203,7 +240,9 @@ pub struct TerminalView {
     engine: TerminalEngine,
     scheme: TerminalColorScheme,
     font_size: f32,
+    on_font_size_change: Option<Rc<dyn Fn(f32, &mut Window, &mut App)>>,
     prefs: TerminalPrefs,
+    pending_paste: Option<String>,
     highlight_rules: Vec<CompiledHighlightRule>,
     selection_anchor: Option<(i32, usize)>,
     selection_end: Option<(i32, usize)>,
@@ -344,7 +383,9 @@ impl TerminalView {
             engine,
             scheme,
             font_size: DEFAULT_FONT_SIZE,
+            on_font_size_change: None,
             prefs: TerminalPrefs::default(),
+            pending_paste: None,
             highlight_rules: CompiledHighlightRule::compile_all(default_highlight_rules()),
             selection_anchor: None,
             selection_end: None,
@@ -387,11 +428,27 @@ impl TerminalView {
 
     /// Update terminal behavior preferences (copy-on-select, right-click paste, URL click, highlights).
     pub fn set_prefs(&mut self, prefs: TerminalPrefs, cx: &mut Context<Self>) {
+        self.font_size = clamp_font_size(prefs.font_size_px());
         self.prefs = prefs;
         if !self.prefs.cmd_click_url {
             self.hovered_url = None;
         }
         cx.notify();
+    }
+
+    /// Set the terminal font size in pixels, clamped to `9.0..=28.0`.
+    pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.font_size = clamp_font_size(size);
+        cx.notify();
+    }
+
+    /// Register a callback invoked asynchronously when the user zooms via keyboard shortcuts.
+    pub fn on_font_size_change(
+        mut self,
+        cb: impl Fn(f32, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_font_size_change = Some(Rc::new(cb));
+        self
     }
 
     /// Update keyword/regex highlight rules.
@@ -485,20 +542,50 @@ impl TerminalView {
         }));
     }
 
+    fn send_paste_bytes(&mut self, text: String) {
+        let snapshot = self.engine.snapshot();
+        let bytes = if snapshot.bracketed_paste_mode {
+            let mut out = Vec::with_capacity(text.len() + 12);
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(text.as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+            out
+        } else {
+            text.into_bytes()
+        };
+        self.engine.scroll_to_bottom();
+        self.send_bytes(bytes);
+    }
+
+    fn paste_text_or_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        if self.prefs.confirm_multiline_paste && is_multiline_paste(&text) {
+            self.pending_paste = Some(text);
+            cx.notify();
+        } else {
+            self.send_paste_bytes(text);
+            cx.notify();
+        }
+    }
+
+    fn confirm_pending_paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.pending_paste.take() {
+            self.send_paste_bytes(text);
+            cx.notify();
+        }
+    }
+
+    fn cancel_pending_paste(&mut self, cx: &mut Context<Self>) {
+        if self.pending_paste.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let snapshot = self.engine.snapshot();
-            let bytes = if snapshot.bracketed_paste_mode {
-                let mut out = Vec::with_capacity(text.len() + 12);
-                out.extend_from_slice(b"\x1b[200~");
-                out.extend_from_slice(text.as_bytes());
-                out.extend_from_slice(b"\x1b[201~");
-                out
-            } else {
-                text.into_bytes()
-            };
-            self.engine.scroll_to_bottom();
-            self.send_bytes(bytes);
+            self.paste_text_or_prompt(text, cx);
         }
     }
 
@@ -739,11 +826,43 @@ impl TerminalView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
         let mods = ks.modifiers;
+
+        // When the multi-line paste confirmation modal is open, intercept all keys.
+        if self.pending_paste.is_some() {
+            match ks.key.as_str() {
+                "enter" => self.confirm_pending_paste(cx),
+                "escape" => self.cancel_pending_paste(cx),
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+= / Cmd++ / Cmd+- / Cmd+0 adjust or reset terminal font size.
+        if mods.platform && !mods.control && !mods.alt {
+            let next_size = match ks.key.as_str() {
+                "=" | "+" => Some(clamp_font_size(self.font_size + 1.0)),
+                "-" | "_" => Some(clamp_font_size(self.font_size - 1.0)),
+                "0" => Some(DEFAULT_FONT_SIZE),
+                _ => None,
+            };
+            if let Some(new_size) = next_size {
+                self.font_size = new_size;
+                if let Some(cb) = self.on_font_size_change.clone() {
+                    window.defer(cx, move |window, cx| {
+                        cb(new_size, window, cx);
+                    });
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
 
         // Cmd+F toggles inline scrollback search.
         if mods.platform && ks.key.eq_ignore_ascii_case("f") {
@@ -924,12 +1043,13 @@ impl TerminalView {
             )
     }
 
-    fn render_copied_toast(&self) -> impl IntoElement {
+    fn render_copied_toast(&self, has_bottom_pill: bool) -> impl IntoElement {
         let palette = self.scheme.palette();
+        let bottom_offset = if has_bottom_pill { px(44.0) } else { px(10.0) };
         div()
             .absolute()
-            .bottom(px(10.0))
-            .right(px(12.0))
+            .bottom(bottom_offset)
+            .right(px(14.0))
             .px(px(8.0))
             .py(px(3.0))
             .rounded(px(5.0))
@@ -939,6 +1059,158 @@ impl TerminalView {
             .text_xs()
             .text_color(palette.ansi[2])
             .child("Copied")
+    }
+
+    fn render_jump_to_bottom_pill(
+        &self,
+        display_offset: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let palette = self.scheme.palette();
+        let unit = if display_offset == 1 { "line" } else { "lines" };
+        let label = format!("↓ Bottom (+{display_offset} {unit})");
+
+        div()
+            .id("jump-to-bottom-pill")
+            .absolute()
+            .bottom(px(12.0))
+            .right(px(14.0))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(999.0))
+            .bg(palette.selection_bg)
+            .border_1()
+            .border_color(palette.ansi[4])
+            .text_xs()
+            .text_color(palette.fg)
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.engine.scroll_to_bottom();
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn render_multiline_paste_modal(&self, text: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.scheme.palette();
+        let (total_lines, preview, remaining) = multiline_paste_preview(text, 5);
+        let subtitle = format!("{total_lines} lines will be pasted into the terminal:");
+        let more_label = if remaining == 1 {
+            "... (+1 more line)".to_string()
+        } else {
+            format!("... (+{remaining} more lines)")
+        };
+
+        div()
+            .id("multiline-paste-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.55,
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .w(px(440.0))
+                    .max_w(px(520.0))
+                    .p(px(16.0))
+                    .rounded(px(10.0))
+                    .bg(palette.bg)
+                    .border_1()
+                    .border_color(palette.ansi[3])
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.fg)
+                            .child("Confirm Multi-line Paste"),
+                    )
+                    .child(div().text_xs().text_color(palette.ansi[8]).child(subtitle))
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(palette.selection_bg)
+                            .border_1()
+                            .border_color(palette.ansi[8])
+                            .font_family(DEFAULT_FONT_FAMILY)
+                            .text_xs()
+                            .text_color(palette.fg)
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(preview)
+                            .when(remaining > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.ansi[8])
+                                        .child(more_label),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("cancel-multiline-paste")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(palette.selection_bg)
+                                    .border_1()
+                                    .border_color(palette.ansi[8])
+                                    .text_xs()
+                                    .text_color(palette.fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_pending_paste(cx);
+                                    }))
+                                    .child("Cancel (Esc)"),
+                            )
+                            .child(
+                                div()
+                                    .id("confirm-multiline-paste")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(palette.ansi[3])
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.bg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.confirm_pending_paste(cx);
+                                    }))
+                                    .child("Paste (Enter)"),
+                            ),
+                    ),
+            )
     }
 }
 
@@ -976,6 +1248,8 @@ impl Render for TerminalView {
         };
         let hovered_url = self.hovered_url.clone();
         let grid_metrics = self.grid_metrics.clone();
+        let display_offset = self.engine.display_offset();
+        let pending_paste = self.pending_paste.clone();
 
         let term_canvas = canvas(
             move |bounds, window, _cx| {
@@ -1023,7 +1297,15 @@ impl Render for TerminalView {
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .child(term_canvas)
             .when(self.search_open, |el| el.child(self.render_search_bar(cx)))
-            .when(self.copied_notice, |el| el.child(self.render_copied_toast()))
+            .when(display_offset > 0, |el| {
+                el.child(self.render_jump_to_bottom_pill(display_offset, cx))
+            })
+            .when(self.copied_notice, |el| {
+                el.child(self.render_copied_toast(display_offset > 0))
+            })
+            .when_some(pending_paste, |el, text| {
+                el.child(self.render_multiline_paste_modal(&text, cx))
+            })
     }
 }
 

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, Window, div, px,
+    AnyElement, App, CursorStyle, Entity, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, Styled, Window, div, px,
 };
 use tc_core::{HighlightRule, Host, TerminalPrefs};
 use tc_ssh::HostMonitor;
@@ -24,11 +24,12 @@ pub enum SplitAxis {
 }
 
 /// Recursive binary tree representing the split-pane layout of a terminal tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SplitNode {
     Leaf(PaneId),
     Split {
         axis: SplitAxis,
+        ratio: f32,
         first: Box<SplitNode>,
         second: Box<SplitNode>,
     },
@@ -41,6 +42,7 @@ impl SplitNode {
             SplitNode::Leaf(id) if *id == target => {
                 *self = SplitNode::Split {
                     axis,
+                    ratio: 0.5,
                     first: Box::new(SplitNode::Leaf(target)),
                     second: Box::new(SplitNode::Leaf(new_pane)),
                 };
@@ -50,6 +52,53 @@ impl SplitNode {
             SplitNode::Split { first, second, .. } => {
                 first.split_leaf(target, axis, new_pane)
                     || second.split_leaf(target, axis, new_pane)
+            }
+        }
+    }
+
+    /// Update the split ratio at `path` (`false` = `first`, `true` = `second`), clamped to `[0.15..=0.85]`.
+    pub fn set_ratio_at_path(&mut self, path: &[bool], ratio: f32) -> bool {
+        match self {
+            SplitNode::Leaf(_) => false,
+            SplitNode::Split {
+                ratio: node_ratio,
+                first,
+                second,
+                ..
+            } => {
+                if let Some((&branch, rest)) = path.split_first() {
+                    if branch {
+                        second.set_ratio_at_path(rest, ratio)
+                    } else {
+                        first.set_ratio_at_path(rest, ratio)
+                    }
+                } else {
+                    *node_ratio = ratio.clamp(0.15, 0.85);
+                    true
+                }
+            }
+        }
+    }
+
+    /// Read the split ratio at `path` (`false` = `first`, `true` = `second`).
+    pub fn ratio_at_path(&self, path: &[bool]) -> Option<f32> {
+        match self {
+            SplitNode::Leaf(_) => None,
+            SplitNode::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if let Some((&branch, rest)) = path.split_first() {
+                    if branch {
+                        second.ratio_at_path(rest)
+                    } else {
+                        first.ratio_at_path(rest)
+                    }
+                } else {
+                    Some(*ratio)
+                }
             }
         }
     }
@@ -67,6 +116,7 @@ impl SplitNode {
             }
             SplitNode::Split {
                 axis,
+                ratio,
                 first,
                 second,
             } => {
@@ -77,6 +127,7 @@ impl SplitNode {
                     (Some(node), None) | (None, Some(node)) => Some(node),
                     (Some(f), Some(s)) => Some(SplitNode::Split {
                         axis,
+                        ratio,
                         first: Box::new(f),
                         second: Box::new(s),
                     }),
@@ -116,6 +167,7 @@ pub struct TerminalTab {
     pub show_monitor: bool,
     pub sftp_view: Option<Entity<SftpTabView>>,
     pub show_sftp: bool,
+    pub sftp_height_px: f32,
 }
 
 impl TerminalTab {
@@ -136,6 +188,7 @@ impl TerminalTab {
             show_monitor: false,
             sftp_view: None,
             show_sftp: false,
+            sftp_height_px: 320.0,
         }
     }
 
@@ -266,18 +319,47 @@ impl TerminalTab {
         }
     }
 
-    /// Render the recursive split-pane tree with active/broadcast borders and pane headers.
-    pub fn render_node<FSelect, FClose>(
+    /// Render the recursive split-pane tree with active/broadcast borders, pane headers,
+    /// and draggable split dividers.
+    pub fn render_node<FSelect, FClose, FResize>(
         &self,
         node: &SplitNode,
         tab_id: usize,
         palette: ThemePalette,
         on_select: &FSelect,
         on_close: &FClose,
+        on_split_drag: &FResize,
     ) -> AnyElement
     where
         FSelect: Fn(PaneId, &mut Window, &mut App) + Clone + 'static,
         FClose: Fn(PaneId, &mut Window, &mut App) + Clone + 'static,
+        FResize: Fn(Vec<bool>, SplitAxis, f32, f32, bool, &mut Window, &mut App) + Clone + 'static,
+    {
+        self.render_node_at_path(
+            node,
+            Vec::new(),
+            tab_id,
+            palette,
+            on_select,
+            on_close,
+            on_split_drag,
+        )
+    }
+
+    fn render_node_at_path<FSelect, FClose, FResize>(
+        &self,
+        node: &SplitNode,
+        path: Vec<bool>,
+        tab_id: usize,
+        palette: ThemePalette,
+        on_select: &FSelect,
+        on_close: &FClose,
+        on_split_drag: &FResize,
+    ) -> AnyElement
+    where
+        FSelect: Fn(PaneId, &mut Window, &mut App) + Clone + 'static,
+        FClose: Fn(PaneId, &mut Window, &mut App) + Clone + 'static,
+        FResize: Fn(Vec<bool>, SplitAxis, f32, f32, bool, &mut Window, &mut App) + Clone + 'static,
     {
         match node {
             SplitNode::Leaf(pane_id) => {
@@ -392,21 +474,177 @@ impl TerminalTab {
             }
             SplitNode::Split {
                 axis,
+                ratio,
                 first,
                 second,
             } => {
-                let container = match axis {
-                    SplitAxis::Horizontal => div().flex().flex_row().flex_1().size_full().gap(px(2.0)),
-                    SplitAxis::Vertical => div().flex().flex_col().flex_1().size_full().gap(px(2.0)),
-                };
-                container
-                    .overflow_hidden()
-                    .child(self.render_node(first, tab_id, palette, on_select, on_close))
-                    .child(self.render_node(second, tab_id, palette, on_select, on_close))
-                    .into_any_element()
+                let mut first_path = path.clone();
+                first_path.push(false);
+                let mut second_path = path.clone();
+                second_path.push(true);
+
+                let first_el = self.render_node_at_path(
+                    first,
+                    first_path,
+                    tab_id,
+                    palette,
+                    on_select,
+                    on_close,
+                    on_split_drag,
+                );
+                let second_el = self.render_node_at_path(
+                    second,
+                    second_path,
+                    tab_id,
+                    palette,
+                    on_select,
+                    on_close,
+                    on_split_drag,
+                );
+
+                let divider_id = split_divider_id(tab_id, &path);
+                let group_name = SharedString::from(format!("split-divider-group-{divider_id}"));
+                let drag_cb = on_split_drag.clone();
+                let path_for_cb = path;
+                let ratio_val = *ratio;
+
+                match axis {
+                    SplitAxis::Horizontal => div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(gpui::relative(ratio_val))
+                                .min_w(px(120.0))
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(first_el),
+                        )
+                        .child(
+                            div()
+                                .id(("split-divider", divider_id))
+                                .group(group_name.clone())
+                                .w(px(6.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        drag_cb(
+                                            path_for_cb.clone(),
+                                            SplitAxis::Horizontal,
+                                            f32::from(event.position.x),
+                                            ratio_val,
+                                            event.click_count == 2,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )
+                                .child(
+                                    div()
+                                        .w(px(2.0))
+                                        .h_full()
+                                        .rounded(px(1.0))
+                                        .bg(palette.border)
+                                        .group_hover(group_name, |s| s.bg(palette.accent)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(120.0))
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(second_el),
+                        )
+                        .into_any_element(),
+                    SplitAxis::Vertical => div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h(gpui::relative(ratio_val))
+                                .min_h(px(80.0))
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(first_el),
+                        )
+                        .child(
+                            div()
+                                .id(("split-divider", divider_id))
+                                .group(group_name.clone())
+                                .h(px(6.0))
+                                .w_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor(CursorStyle::ResizeUpDown)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        drag_cb(
+                                            path_for_cb.clone(),
+                                            SplitAxis::Vertical,
+                                            f32::from(event.position.y),
+                                            ratio_val,
+                                            event.click_count == 2,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )
+                                .child(
+                                    div()
+                                        .h(px(2.0))
+                                        .w_full()
+                                        .rounded(px(1.0))
+                                        .bg(palette.border)
+                                        .group_hover(group_name, |s| s.bg(palette.accent)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(px(80.0))
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(second_el),
+                        )
+                        .into_any_element(),
+                }
             }
         }
     }
+}
+
+fn split_divider_id(tab_id: usize, path: &[bool]) -> usize {
+    let mut h: usize = tab_id.wrapping_mul(0x9e37_79b9) ^ 1;
+    for &bit in path {
+        h = h.wrapping_mul(31).wrapping_add(if bit { 2 } else { 1 });
+    }
+    h
 }
 
 #[cfg(test)]
@@ -438,5 +676,38 @@ mod tests {
 
         // Remove 2 -> None
         assert!(root.remove_leaf(2).is_none());
+    }
+
+    #[test]
+    fn split_node_set_ratio_at_path_and_clamping() {
+        let mut root = SplitNode::Leaf(0);
+        assert_eq!(root.ratio_at_path(&[]), None);
+        assert!(!root.set_ratio_at_path(&[], 0.6));
+
+        // Split 0 horizontally -> Split(0, 1) with default 0.5
+        assert!(root.split_leaf(0, SplitAxis::Horizontal, 1));
+        assert_eq!(root.ratio_at_path(&[]), Some(0.5));
+
+        // Split 1 vertically -> Split(0, Split(1, 2))
+        assert!(root.split_leaf(1, SplitAxis::Vertical, 2));
+        assert_eq!(root.ratio_at_path(&[true]), Some(0.5));
+        assert_eq!(root.ratio_at_path(&[false]), None);
+
+        // Update root ratio and nested ratio
+        assert!(root.set_ratio_at_path(&[], 0.65));
+        assert_eq!(root.ratio_at_path(&[]), Some(0.65));
+
+        assert!(root.set_ratio_at_path(&[true], 0.30));
+        assert_eq!(root.ratio_at_path(&[true]), Some(0.30));
+
+        // Clamping to [0.15..=0.85]
+        assert!(root.set_ratio_at_path(&[], 0.01));
+        assert_eq!(root.ratio_at_path(&[]), Some(0.15));
+
+        assert!(root.set_ratio_at_path(&[true], 0.99));
+        assert_eq!(root.ratio_at_path(&[true]), Some(0.85));
+
+        // Invalid path returns false
+        assert!(!root.set_ratio_at_path(&[false, true], 0.5));
     }
 }

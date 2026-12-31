@@ -17,7 +17,10 @@ pub use input::keystroke_to_bytes;
 pub use osc133::{CommandBlock, CommandStatus, Osc133Marker, Osc133Parser};
 pub use tc_core::{CoreError, CoreResult, SessionBackend, SessionId, SessionState};
 pub use theme::{TerminalColorScheme, TerminalPalette};
-pub use view::{TerminalView, extract_selected_text, normalize_selection};
+pub use view::{
+    DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, TerminalView, clamp_font_size,
+    extract_selected_text, is_multiline_paste, multiline_paste_preview, normalize_selection,
+};
 
 #[cfg(test)]
 mod tests {
@@ -418,5 +421,63 @@ mod tests {
         let full = engine.extract_text_range((-1000, 0), (1000, 500));
         assert!(full.starts_with("line-00 payload-text\n"));
         assert!(full.ends_with("\nline-09 payload-text"));
+    }
+
+    #[test]
+    fn is_multiline_paste_detects_multiline_and_normalizes_newlines() {
+        assert!(!is_multiline_paste(""));
+        assert!(!is_multiline_paste("   "));
+        assert!(!is_multiline_paste("echo hello"));
+        assert!(!is_multiline_paste("echo hello\n"));
+        assert!(!is_multiline_paste("echo hello\r\n"));
+        assert!(!is_multiline_paste("\n\n"));
+        assert!(!is_multiline_paste("  \n  echo hello  \n  "));
+
+        assert!(is_multiline_paste("echo one\necho two"));
+        assert!(is_multiline_paste("echo one\r\necho two\r\n"));
+        assert!(is_multiline_paste("echo one\recho two"));
+        assert!(is_multiline_paste("echo one\n\necho two"));
+        assert!(is_multiline_paste("a\n   \nb"));
+    }
+
+    #[test]
+    fn multiline_paste_preview_limits_lines_and_counts_remaining() {
+        let short = "line1\nline2\nline3";
+        assert_eq!(
+            multiline_paste_preview(short, 5),
+            (3, "line1\nline2\nline3".to_string(), 0)
+        );
+
+        let long = "l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\n";
+        assert_eq!(
+            multiline_paste_preview(long, 5),
+            (7, "l1\nl2\nl3\nl4\nl5".to_string(), 2)
+        );
+
+        let cr_only = "a\rb\rc";
+        assert_eq!(
+            multiline_paste_preview(cr_only, 2),
+            (3, "a\nb".to_string(), 1)
+        );
+
+        assert_eq!(multiline_paste_preview("", 5), (0, String::new(), 0));
+    }
+
+    #[test]
+    fn font_size_clamping_respects_bounds_and_defaults() {
+        assert_eq!(DEFAULT_FONT_SIZE, 13.5);
+        assert_eq!(clamp_font_size(4.0), MIN_FONT_SIZE);
+        assert_eq!(clamp_font_size(9.0), 9.0);
+        assert_eq!(clamp_font_size(14.5), 14.5);
+        assert_eq!(clamp_font_size(28.0), 28.0);
+        assert_eq!(clamp_font_size(99.0), MAX_FONT_SIZE);
+        assert_eq!(clamp_font_size(f32::NAN), DEFAULT_FONT_SIZE);
+
+        let mut prefs = tc_core::TerminalPrefs::default();
+        assert_eq!(prefs.font_size_px(), DEFAULT_FONT_SIZE);
+        prefs.set_font_size_px(3.0);
+        assert_eq!(prefs.font_size_px(), MIN_FONT_SIZE);
+        prefs.set_font_size_px(42.0);
+        assert_eq!(prefs.font_size_px(), MAX_FONT_SIZE);
     }
 }

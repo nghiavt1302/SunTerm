@@ -178,4 +178,19 @@ mod tests {
         assert_eq!(AccentColor::Emerald.label(), "Emerald");
         assert_eq!(AccentColor::Violet.label(), "Violet");
     }
+
+    #[test]
+    fn terminal_prefs_font_size_and_multiline_paste_defaults() {
+        let mut prefs: TerminalPrefs = serde_json::from_str("{}").unwrap();
+        assert!(prefs.confirm_multiline_paste);
+        assert_eq!(prefs.font_size_x10, 135);
+        assert!((prefs.font_size_px() - 13.5).abs() < f32::EPSILON);
+
+        prefs.set_font_size_px(40.0);
+        assert_eq!(prefs.font_size_x10, 280);
+        prefs.set_font_size_px(4.0);
+        assert_eq!(prefs.font_size_x10, 90);
+        prefs.set_font_size_px(15.5);
+        assert_eq!(prefs.font_size_x10, 155);
+    }
 }

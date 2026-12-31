@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use gpui::{
-    AppContext, Context, Entity, ExternalPaths, Focusable, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, anchored, deferred, div, hsla,
-    prelude::FluentBuilder, px,
+    AppContext, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    anchored, deferred, div, hsla, prelude::FluentBuilder, px,
 };
 use tc_core::{Host, LocalEditor, Protocol};
 use tc_sftp::{
@@ -169,6 +169,9 @@ struct SftpPaneState {
     error: Option<String>,
     show_source_picker: bool,
     show_hidden: bool,
+    show_filter: bool,
+    filter_input: Entity<TextInput>,
+    filter_query: String,
 }
 
 impl SftpPaneState {
@@ -182,6 +185,34 @@ impl SftpPaneState {
                     });
                 },
             )
+        });
+        let view_filter_change = cx.entity().downgrade();
+        let view_filter_esc = cx.entity().downgrade();
+        let filter_input = cx.new(|cx| {
+            TextInput::new("Filter files...", false, theme.clone(), cx)
+                .on_change(move |val, window, cx| {
+                    let query = val.to_string();
+                    let view = view_filter_change.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.pane_mut(side).filter_query = query;
+                            cx.notify();
+                        });
+                    });
+                })
+                .on_escape(move |window, cx| {
+                    let view = view_filter_esc.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            let pane = this.pane_mut(side);
+                            pane.show_filter = false;
+                            pane.filter_query.clear();
+                            let input = pane.filter_input.clone();
+                            input.update(cx, |inp, cx| inp.clear(cx));
+                            cx.notify();
+                        });
+                    });
+                })
         });
         Self {
             source: PaneSource::Local,
@@ -198,6 +229,9 @@ impl SftpPaneState {
             error: None,
             show_source_picker: false,
             show_hidden: false,
+            show_filter: false,
+            filter_input,
+            filter_query: String::new(),
         }
     }
 
@@ -220,13 +254,20 @@ pub struct SftpTabView {
     right: SftpPaneState,
     transfer_queue: TransferQueue,
     transfer_items: Vec<TransferItem>,
+    queue_expanded: bool,
     local_edit_manager: LocalEditManager,
     local_edit_entries: Vec<LocalEditEntry>,
     pending_conflicts: VecDeque<DropConflict>,
     context_menu: Option<SftpContextMenu>,
     create_modal: Option<CreateItemModal>,
     create_input: Entity<TextInput>,
+    rename_modal: Option<(PaneSide, FsEntry)>,
+    rename_input: Entity<TextInput>,
+    confirm_delete: Option<(PaneSide, FsEntry)>,
     file_editor_modal: Option<FileEditorModalState>,
+    split_ratio: f32,
+    dragging_split: Option<(f32, f32)>,
+    panes_width: Arc<Mutex<f32>>,
     _poll_task: gpui::Task<()>,
 }
 
@@ -265,6 +306,28 @@ impl SftpTabView {
                     });
                 })
         });
+        let view_rename_submit = cx.entity().downgrade();
+        let view_rename_esc = cx.entity().downgrade();
+        let rename_input = cx.new(|cx| {
+            TextInput::new("New name", false, theme.clone(), cx)
+                .on_submit(move |_, window, cx| {
+                    let view = view_rename_submit.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.submit_rename_item(cx);
+                        });
+                    });
+                })
+                .on_escape(move |window, cx| {
+                    let view = view_rename_esc.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.rename_modal = None;
+                            cx.notify();
+                        });
+                    });
+                })
+        });
         let transfer_queue = TransferQueue::new();
         let local_edit_manager = LocalEditManager::new();
 
@@ -282,6 +345,7 @@ impl SftpTabView {
                     let mut changed = false;
 
                     if view.transfer_items != items {
+                        let became_non_empty = view.transfer_items.is_empty() && !items.is_empty();
                         let newly_completed = items.iter().any(|item| {
                             item.status == TransferStatus::Completed
                                 && view
@@ -292,6 +356,9 @@ impl SftpTabView {
                                     .unwrap_or(true)
                         });
                         view.transfer_items = items;
+                        if became_non_empty {
+                            view.queue_expanded = true;
+                        }
                         if newly_completed {
                             view.refresh_pane(PaneSide::Left, cx);
                             view.refresh_pane(PaneSide::Right, cx);
@@ -348,13 +415,20 @@ impl SftpTabView {
             right,
             transfer_queue,
             transfer_items: Vec::new(),
+            queue_expanded: false,
             local_edit_manager,
             local_edit_entries: Vec::new(),
             pending_conflicts: VecDeque::new(),
             context_menu: None,
             create_modal: None,
             create_input,
+            rename_modal: None,
+            rename_input,
+            confirm_delete: None,
             file_editor_modal: None,
+            split_ratio: 0.5,
+            dragging_split: None,
+            panes_width: Arc::new(Mutex::new(1000.0)),
             _poll_task: poll_task,
         };
 
@@ -782,6 +856,8 @@ impl SftpTabView {
         };
         let dest_path = join_remote_path(&dest_dir, &target_name);
 
+        self.queue_expanded = true;
+
         if !is_dir {
             let _guard = self.tokio_handle.enter();
             self.transfer_queue.enqueue(
@@ -886,6 +962,8 @@ impl SftpTabView {
         };
         let src_provider: Arc<dyn FileSystemProvider> = Arc::new(LocalFsProvider::new());
         let dest_path = join_remote_path(&dest_dir, &target_name);
+
+        self.queue_expanded = true;
 
         if !is_dir {
             let _guard = self.tokio_handle.enter();
@@ -1172,11 +1250,68 @@ impl SftpTabView {
         .detach();
     }
 
-    fn delete_selected(&mut self, side: PaneSide, cx: &mut Context<Self>) {
-        let Some(provider) = self.pane(side).provider.clone() else {
+    fn submit_rename_item(&mut self, cx: &mut Context<Self>) {
+        let Some((side, entry)) = self.rename_modal.clone() else {
             return;
         };
-        let Some(entry) = self.pane(side).selected_entry().cloned() else {
+        let raw_name = self.rename_input.read(cx).value().to_string();
+        let new_name = match validate_new_entry_name(&raw_name) {
+            Ok(valid) => valid.to_string(),
+            Err(err) => {
+                self.pane_mut(side).error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if new_name == entry.name {
+            self.rename_modal = None;
+            cx.notify();
+            return;
+        }
+        let Some(provider) = self.pane(side).provider.clone() else {
+            self.rename_modal = None;
+            cx.notify();
+            return;
+        };
+
+        let parent = parent_path(&entry.path);
+        let new_path = join_remote_path(&parent, &new_name);
+        let is_dotfile = new_name.starts_with('.');
+
+        self.rename_modal = None;
+        self.pane_mut(side).error = None;
+        cx.notify();
+
+        let from_path = entry.path.clone();
+        let to_path = new_path.clone();
+        let (tx, rx) = flume::bounded(1);
+        self.tokio_handle.spawn(async move {
+            let res = provider.rename(&from_path, &to_path).await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Ok(result) = rx.recv_async().await {
+                let _ = this.update(cx, |view, cx| match result {
+                    Ok(()) => {
+                        if is_dotfile {
+                            view.pane_mut(side).show_hidden = true;
+                        }
+                        view.refresh_pane(side, cx);
+                        view.pane_mut(side).selected_path = Some(new_path);
+                    }
+                    Err(err) => {
+                        view.pane_mut(side).error = Some(format!("Rename failed: {err}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn delete_entry(&mut self, side: PaneSide, entry: FsEntry, cx: &mut Context<Self>) {
+        let Some(provider) = self.pane(side).provider.clone() else {
             return;
         };
 
@@ -1465,8 +1600,8 @@ impl SftpTabView {
             .flex()
             .flex_col()
             .flex_1()
-            .h_full()
-            .min_w(px(280.0))
+            .size_full()
+            .min_w(px(0.0))
             .bg(palette.bg)
             .border_1()
             .border_color(palette.border)
@@ -1540,6 +1675,51 @@ impl SftpTabView {
                                         }))
                                         .child(if is_sudo { "Sudo ON" } else { "Sudo" }),
                                 )
+                            })
+                            .child({
+                                let show_filter = pane.show_filter;
+                                let filter_active =
+                                    show_filter || !pane.filter_query.trim().is_empty();
+                                div()
+                                    .id(("sftp-filter-toggle", side_key))
+                                    .px(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(if filter_active {
+                                        palette.accent_soft
+                                    } else {
+                                        palette.bg
+                                    })
+                                    .border_1()
+                                    .border_color(if filter_active {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    })
+                                    .text_xs()
+                                    .text_color(if filter_active {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let p = this.pane_mut(side);
+                                        p.show_filter = !p.show_filter;
+                                        if p.show_filter {
+                                            let fh = p.filter_input.read(cx).focus_handle(cx);
+                                            window.defer(cx, move |window, cx| {
+                                                window.focus(&fh, cx);
+                                            });
+                                        } else {
+                                            p.filter_query.clear();
+                                            let input = p.filter_input.clone();
+                                            input.update(cx, |inp, cx| inp.clear(cx));
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("🔍")
                             })
                             .child({
                                 let show_hidden = pane.show_hidden;
@@ -1695,6 +1875,50 @@ impl SftpTabView {
                             .child(pane.path_input.clone()),
                     ),
             )
+            // Compact filter row (when enabled)
+            .when(pane.show_filter, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .bg(palette.surface)
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(80.0))
+                                .child(pane.filter_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("sftp-filter-close", side_key))
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(palette.bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let p = this.pane_mut(side);
+                                    p.show_filter = false;
+                                    p.filter_query.clear();
+                                    let input = p.filter_input.clone();
+                                    input.update(cx, |inp, cx| inp.clear(cx));
+                                    cx.notify();
+                                }))
+                                .child("✕"),
+                        ),
+                )
+            })
             // Error banner
             .when_some(pane.error.clone(), |el, err| {
                 el.child(
@@ -1829,29 +2053,42 @@ impl SftpTabView {
                                 .child("Loading directory..."),
                         )
                     })
-                    .when(!pane.loading && pane.entries.iter().all(|e| !is_entry_visible(&e.name, pane.show_hidden)), |el| {
-                        let msg = if pane.entries.is_empty() {
-                            "Directory is empty. Drag files here to upload."
-                        } else {
-                            "Only hidden items in this folder. Enable 'Hidden' to view."
-                        };
-                        el.child(
-                            div()
-                                .p(px(12.0))
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child(msg),
-                        )
-                    })
+                    .when(
+                        !pane.loading
+                            && pane.entries.iter().all(|e| {
+                                !(is_entry_visible(&e.name, pane.show_hidden)
+                                    && matches_filter(&e.name, &pane.filter_query))
+                            }),
+                        |el| {
+                            let msg = if pane.entries.is_empty() {
+                                "Directory is empty. Drag files here to upload."
+                            } else if !pane.filter_query.trim().is_empty() {
+                                "No items match filter."
+                            } else {
+                                "Only hidden items in this folder. Enable 'Hidden' to view."
+                            };
+                            el.child(
+                                div()
+                                    .p(px(12.0))
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(msg),
+                            )
+                        },
+                    )
                     .children(
                         pane.entries
                             .iter()
-                            .filter(|e| is_entry_visible(&e.name, pane.show_hidden))
+                            .filter(|e| {
+                                is_entry_visible(&e.name, pane.show_hidden)
+                                    && matches_filter(&e.name, &pane.filter_query)
+                            })
                             .enumerate()
                             .map(|(idx, entry)| {
                         let is_selected = pane.selected_path.as_deref() == Some(entry.path.as_str());
                         let entry_path = entry.path.clone();
                         let entry_for_ctx = entry.clone();
+                        let entry_for_click = entry.clone();
                         let entry_is_dir = entry.is_dir;
                         let icon = if entry.is_dir { "📁" } else { "📄" };
                         let size_str = if entry.is_dir {
@@ -1908,14 +2145,25 @@ impl SftpTabView {
                                     cx.notify();
                                 }),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 this.context_menu = None;
                                 let already_selected = this.pane(side).selected_path.as_deref()
                                     == Some(entry_path.as_str());
-                                if already_selected && entry_is_dir {
-                                    this.navigate_to(side, entry_path.clone(), cx);
+                                this.pane_mut(side).selected_path = Some(entry_path.clone());
+                                if entry_is_dir {
+                                    if event.click_count() >= 2 || already_selected {
+                                        this.navigate_to(side, entry_path.clone(), cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                } else if event.click_count() >= 2 {
+                                    this.open_builtin_editor(
+                                        side,
+                                        entry_for_click.clone(),
+                                        window,
+                                        cx,
+                                    );
                                 } else {
-                                    this.pane_mut(side).selected_path = Some(entry_path.clone());
                                     cx.notify();
                                 }
                             }))
@@ -2060,19 +2308,58 @@ impl SftpTabView {
                                 )
                             })
                             .when(has_target, |el| {
+                                let entry_for_rename = menu.target_entry.clone();
+                                let entry_for_copy_path = menu.target_entry.clone();
                                 el.child(item_row("sftp-ctx-copy", copy_label, false).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         this.context_menu = None;
                                         this.enqueue_copy(side, cx);
                                     }),
                                 ))
+                                .child(
+                                    item_row("sftp-ctx-rename", "Rename...", false).on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.context_menu = None;
+                                            if let Some(entry) = entry_for_rename.clone() {
+                                                let current_name = entry.name.clone();
+                                                this.rename_modal = Some((side, entry));
+                                                this.rename_input.update(cx, |inp, cx| {
+                                                    inp.set_value(current_name, cx);
+                                                });
+                                                let fh =
+                                                    this.rename_input.read(cx).focus_handle(cx);
+                                                window.defer(cx, move |window, cx| {
+                                                    window.focus(&fh, cx);
+                                                });
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    item_row("sftp-ctx-copy-path", "Copy Path", false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.context_menu = None;
+                                            if let Some(entry) = entry_for_copy_path.clone() {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    entry.path,
+                                                ));
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
                             })
                             .when(has_target, |el| {
+                                let entry_for_delete = menu.target_entry.clone();
                                 el.child(
                                     item_row("sftp-ctx-delete", "Delete", true).on_click(
                                         cx.listener(move |this, _, _, cx| {
                                             this.context_menu = None;
-                                            this.delete_selected(side, cx);
+                                            if let Some(entry) = entry_for_delete.clone() {
+                                                this.confirm_delete = Some((side, entry));
+                                                cx.notify();
+                                            }
                                         }),
                                     ),
                                 )
@@ -2550,6 +2837,225 @@ impl SftpTabView {
             )
     }
 
+    fn render_rename_modal(
+        &self,
+        entry: &FsEntry,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let title = if entry.is_dir {
+            "Rename Folder"
+        } else {
+            "Rename File"
+        };
+
+        div()
+            .id("sftp-rename-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0.0, 0.0, 0.0, 0.55))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.rename_modal = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("sftp-rename-dialog")
+                    .flex()
+                    .flex_col()
+                    .w(px(400.0))
+                    .p(px(18.0))
+                    .gap(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(div().text_sm().text_color(palette.text).child(title))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(format!("Current: {}", entry.name)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("Enter new name:"),
+                            )
+                            .child(self.rename_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("sftp-rename-cancel")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.bg)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .text_xs()
+                                    .text_color(palette.text)
+                                    .hover(|s| s.bg(palette.hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rename_modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("sftp-rename-submit")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.accent)
+                                    .text_xs()
+                                    .text_color(palette.accent_fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_rename_item(cx);
+                                    }))
+                                    .child("Rename"),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_confirm_delete_modal(
+        &self,
+        side: PaneSide,
+        entry: &FsEntry,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let entry_for_delete = entry.clone();
+        let message = if entry.is_dir {
+            format!(
+                "Are you sure you want to delete \"{}\"? This will permanently delete the folder and all of its contents.",
+                entry.name
+            )
+        } else {
+            format!("Are you sure you want to delete \"{}\"?", entry.name)
+        };
+
+        div()
+            .id("sftp-confirm-delete-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0.0, 0.0, 0.0, 0.55))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.confirm_delete = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("sftp-confirm-delete-dialog")
+                    .flex()
+                    .flex_col()
+                    .w(px(400.0))
+                    .p(px(18.0))
+                    .gap(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.text)
+                            .child("Confirm Delete"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(message),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("sftp-confirm-delete-cancel")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.bg)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .text_xs()
+                                    .text_color(palette.text)
+                                    .hover(|s| s.bg(palette.hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_delete = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("sftp-confirm-delete-submit")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.danger)
+                                    .text_xs()
+                                    .text_color(gpui::rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.confirm_delete = None;
+                                        this.delete_entry(side, entry_for_delete.clone(), cx);
+                                        cx.notify();
+                                    }))
+                                    .child("Delete"),
+                            ),
+                    ),
+            )
+    }
+
     fn render_conflict_modal(
         &self,
         conflict: &DropConflict,
@@ -2886,40 +3392,46 @@ impl SftpTabView {
             ("20 MB/s", Some(20 * 1_048_576)),
         ];
 
+        let queue_chevron = if self.queue_expanded { "▾" } else { "▴" };
+
         div()
             .flex()
             .flex_col()
-            .h(px(150.0))
+            .when(self.queue_expanded, |el| el.h(px(150.0)))
             .w_full()
             .bg(palette.surface)
             .border_t_1()
             .border_color(palette.border)
             .child(
                 div()
+                    .id("sftp-queue-header")
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .h(px(26.0))
                     .px(px(12.0))
-                    .py(px(6.0))
                     .bg(palette.titlebar)
-                    .border_b_1()
-                    .border_color(palette.border)
+                    .when(self.queue_expanded, |el| {
+                        el.border_b_1().border_color(palette.border)
+                    })
                     .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.queue_expanded = !this.queue_expanded;
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_color(palette.text)
-                                    .child(format!(
-                                        "Transfer Queue ({})",
-                                        self.transfer_items.len()
-                                    )),
-                            )
+                            .child(div().text_color(palette.text).child(format!(
+                                "Transfer Queue ({}) {}",
+                                self.transfer_items.len(),
+                                queue_chevron
+                            )))
                             .child(
                                 div()
                                     .flex()
@@ -2960,6 +3472,7 @@ impl SftpTabView {
                                                 })
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
                                                     this.transfer_queue.set_rate_limit(limit);
                                                     cx.notify();
                                                 }))
@@ -2981,6 +3494,7 @@ impl SftpTabView {
                             .hover(|s| s.bg(palette.hover).text_color(palette.text))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.transfer_queue.clear_finished();
                                 this.transfer_items = this.transfer_queue.list();
                                 cx.notify();
@@ -2988,26 +3502,27 @@ impl SftpTabView {
                             .child("Clear Finished"),
                     ),
             )
-            .child(
-                div()
-                    .id("sftp-queue-list")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p(px(6.0))
-                    .gap(px(4.0))
-                    .when(self.transfer_items.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(8.0))
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("No transfers yet. Select a file and click 'Copy →' or '← Copy'."),
-                        )
-                    })
-                    .children(self.transfer_items.iter().enumerate().map(|(idx, item)| {
+            .when(self.queue_expanded, |el| {
+                el.child(
+                    div()
+                        .id("sftp-queue-list")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .p(px(6.0))
+                        .gap(px(4.0))
+                        .when(self.transfer_items.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(8.0))
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("No transfers yet. Select a file and click 'Copy →' or '← Copy'."),
+                            )
+                        })
+                        .children(self.transfer_items.iter().enumerate().map(|(idx, item)| {
                         let item_id = item.id;
                         let pct = (item.progress() * 100.0).round() as u32;
                         let dir_badge = match item.direction {
@@ -3145,7 +3660,8 @@ impl SftpTabView {
                                 )
                             })
                     })),
-            )
+                )
+            })
     }
 }
 
@@ -3160,23 +3676,151 @@ impl Render for SftpTabView {
             .filter(|h| h.protocol == Protocol::Ssh)
             .collect();
 
+        let is_dragging_split = self.dragging_split.is_some();
+        let panes_width_for_canvas = self.panes_width.clone();
+
         div()
             .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(palette.bg)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if let Some((side, entry)) = this.confirm_delete.clone() {
+                    match event.keystroke.key.as_str() {
+                        "escape" => {
+                            this.confirm_delete = None;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                        "enter" => {
+                            this.confirm_delete = None;
+                            this.delete_entry(side, entry, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _window, cx| {
+                if let Some((start_x, start_ratio)) = this.dragging_split {
+                    let width = *this.panes_width.lock().unwrap_or_else(|e| e.into_inner());
+                    this.split_ratio =
+                        clamp_split_ratio(start_ratio, f32::from(event.position.x) - start_x, width);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _window, cx| {
+                    if this.dragging_split.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _window, cx| {
+                    if this.dragging_split.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .w_full()
                     .p(px(8.0))
-                    .gap(px(8.0))
                     .overflow_hidden()
-                    .child(self.render_pane(PaneSide::Left, palette, &ssh_hosts, cx))
-                    .child(self.render_pane(PaneSide::Right, palette, &ssh_hosts, cx)),
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(0.0))
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, _window, _cx| {
+                                        let w = f32::from(bounds.size.width);
+                                        if w > 0.0 {
+                                            if let Ok(mut guard) = panes_width_for_canvas.lock() {
+                                                *guard = w;
+                                            }
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .w_full()
+                                .h(px(0.0)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(gpui::relative(self.split_ratio))
+                            .min_w(px(200.0))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(self.render_pane(PaneSide::Left, palette, &ssh_hosts, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("sftp-pane-divider")
+                            .group("sftp-pane-divider-group")
+                            .w(px(8.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(gpui::CursorStyle::ResizeLeftRight)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    if event.click_count == 2 {
+                                        this.split_ratio = 0.5;
+                                        this.dragging_split = None;
+                                    } else {
+                                        this.dragging_split = Some((
+                                            f32::from(event.position.x),
+                                            this.split_ratio,
+                                        ));
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(2.0))
+                                    .h_full()
+                                    .rounded(px(1.0))
+                                    .bg(if is_dragging_split {
+                                        palette.accent
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .group_hover("sftp-pane-divider-group", |s| {
+                                        s.bg(palette.accent)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(self.render_pane(PaneSide::Right, palette, &ssh_hosts, cx)),
+                    ),
             )
             .when(!self.local_edit_entries.is_empty(), |el| {
                 el.child(self.render_local_edits_bar(palette, cx))
@@ -3189,6 +3833,12 @@ impl Render for SftpTabView {
             .when_some(self.create_modal, |el, modal| {
                 el.child(self.render_create_modal(&modal, palette, cx))
             })
+            .when_some(self.rename_modal.as_ref(), |el, (_side, entry)| {
+                el.child(self.render_rename_modal(entry, palette, cx))
+            })
+            .when_some(self.confirm_delete.as_ref(), |el, (side, entry)| {
+                el.child(self.render_confirm_delete_modal(*side, entry, palette, cx))
+            })
             .when_some(self.file_editor_modal.as_ref(), |el, modal| {
                 el.child(self.render_file_editor_modal(modal, palette, cx))
             })
@@ -3196,6 +3846,10 @@ impl Render for SftpTabView {
                 el.child(self.render_context_menu(&menu, palette, cx))
             })
     }
+}
+
+pub(crate) fn clamp_split_ratio(start_ratio: f32, delta_px: f32, total_px: f32) -> f32 {
+    (start_ratio + delta_px / total_px.max(300.0)).clamp(0.20, 0.80)
 }
 
 async fn enqueue_provider_directory_recursive(
@@ -3393,6 +4047,14 @@ fn is_entry_visible(name: &str, show_hidden: bool) -> bool {
     show_hidden || !name.starts_with('.')
 }
 
+fn matches_filter(name: &str, query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    name.to_lowercase().contains(&trimmed.to_lowercase())
+}
+
 fn validate_new_entry_name(raw: &str) -> Result<&str, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3496,5 +4158,27 @@ mod tests {
         assert!(!is_entry_visible(".git", false));
         assert!(is_entry_visible(".env", true));
         assert!(is_entry_visible(".git", true));
+    }
+
+    #[test]
+    fn matches_filter_case_insensitive() {
+        assert!(matches_filter("README.md", ""));
+        assert!(matches_filter("README.md", "   "));
+        assert!(matches_filter("README.md", "read"));
+        assert!(matches_filter("README.md", "ME.MD"));
+        assert!(matches_filter("config.yaml", "  YAML "));
+        assert!(!matches_filter("config.yaml", "json"));
+    }
+
+    #[test]
+    fn clamp_split_ratio_bounds() {
+        assert!((clamp_split_ratio(0.5, 0.0, 1000.0) - 0.5).abs() < 1e-6);
+        assert!((clamp_split_ratio(0.5, 100.0, 1000.0) - 0.6).abs() < 1e-6);
+        assert!((clamp_split_ratio(0.5, -100.0, 1000.0) - 0.4).abs() < 1e-6);
+        // Clamp at upper and lower bounds
+        assert!((clamp_split_ratio(0.5, 800.0, 1000.0) - 0.80).abs() < 1e-6);
+        assert!((clamp_split_ratio(0.5, -800.0, 1000.0) - 0.20).abs() < 1e-6);
+        // Floor total_px at 300.0
+        assert!((clamp_split_ratio(0.5, 60.0, 0.0) - 0.70).abs() < 1e-6);
     }
 }

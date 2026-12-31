@@ -3616,6 +3616,140 @@ impl AppShell {
                                         "Keyword Highlighting: {}",
                                         if prefs.highlight_enabled { "ON" } else { "OFF" }
                                     )),
+                            )
+                            .child(
+                                div()
+                                    .id("pref-confirm-multiline-paste")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(if prefs.confirm_multiline_paste {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if prefs.confirm_multiline_paste {
+                                        palette.accent_soft
+                                    } else {
+                                        palette.bg
+                                    })
+                                    .text_xs()
+                                    .text_color(if prefs.confirm_multiline_paste {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let mut p = this.terminal_prefs.clone();
+                                        p.confirm_multiline_paste = !p.confirm_multiline_paste;
+                                        this.apply_terminal_prefs(p, cx);
+                                    }))
+                                    .child(format!(
+                                        "Confirm before pasting multiple lines: {}",
+                                        if prefs.confirm_multiline_paste {
+                                            "ON"
+                                        } else {
+                                            "OFF"
+                                        }
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text)
+                                            .child(format!(
+                                                "Font Size: {:.1} px",
+                                                prefs.font_size_px()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child("Cmd+= / Cmd+- / Cmd+0"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("pref-font-size-dec")
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .bg(palette.bg)
+                                            .text_xs()
+                                            .text_color(palette.text)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let mut p = this.terminal_prefs.clone();
+                                                p.set_font_size_px(p.font_size_px() - 1.0);
+                                                this.apply_terminal_prefs(p, cx);
+                                            }))
+                                            .child("-"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pref-font-size-reset")
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .bg(palette.bg)
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let mut p = this.terminal_prefs.clone();
+                                                p.set_font_size_px(
+                                                    tc_core::TerminalPrefs::default()
+                                                        .font_size_px(),
+                                                );
+                                                this.apply_terminal_prefs(p, cx);
+                                            }))
+                                            .child("Reset"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pref-font-size-inc")
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .bg(palette.bg)
+                                            .text_xs()
+                                            .text_color(palette.text)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let mut p = this.terminal_prefs.clone();
+                                                p.set_font_size_px(p.font_size_px() + 1.0);
+                                                this.apply_terminal_prefs(p, cx);
+                                            }))
+                                            .child("+"),
+                                    ),
                             ),
                     )
                     .child(

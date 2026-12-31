@@ -8,7 +8,7 @@ use gpui::{
     canvas, div, prelude::FluentBuilder, px,
 };
 
-use crate::actions::{Copy, Cut, Paste, SelectAll, Undo};
+use crate::actions::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use crate::theme::SharedTheme;
 
 type EditorCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
@@ -31,6 +31,8 @@ struct EditorBuffer {
     anchor: Option<usize>,
     /// Undo snapshots `(text, cursor)`, capped at `MAX_UNDO_ENTRIES`.
     undo_stack: Vec<(String, usize)>,
+    /// Redo snapshots `(text, cursor)`, capped at `MAX_UNDO_ENTRIES`.
+    redo_stack: Vec<(String, usize)>,
 }
 
 impl EditorBuffer {
@@ -41,6 +43,7 @@ impl EditorBuffer {
             cursor: 0,
             anchor: None,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
@@ -53,6 +56,7 @@ impl EditorBuffer {
         self.cursor = 0;
         self.anchor = None;
         self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
     fn cursor(&self) -> usize {
@@ -68,14 +72,33 @@ impl EditorBuffer {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push((self.text.clone(), self.cursor));
+        self.redo_stack.clear();
     }
 
     fn undo(&mut self) -> bool {
         let Some((prev_text, prev_cursor)) = self.undo_stack.pop() else {
             return false;
         };
+        if self.redo_stack.len() >= MAX_UNDO_ENTRIES {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push((self.text.clone(), self.cursor));
         self.text = prev_text;
         self.cursor = clamp_char_boundary(&self.text, prev_cursor);
+        self.anchor = None;
+        true
+    }
+
+    pub(crate) fn redo(&mut self) -> bool {
+        let Some((next_text, next_cursor)) = self.redo_stack.pop() else {
+            return false;
+        };
+        if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.text.clone(), self.cursor));
+        self.text = next_text;
+        self.cursor = clamp_char_boundary(&self.text, next_cursor);
         self.anchor = None;
         true
     }
@@ -391,6 +414,53 @@ fn line_end_byte(s: &str, byte_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+/// UTF-8-safe case-insensitive search returning non-overlapping byte ranges `(start, end)` in `text`.
+pub(crate) fn find_matches_case_insensitive(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let query_lower: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if query_lower.is_empty() {
+        return Vec::new();
+    }
+    let text_lower: Vec<(usize, usize, char)> = text
+        .char_indices()
+        .flat_map(|(byte_idx, ch)| {
+            let end_idx = byte_idx + ch.len_utf8();
+            ch.to_lowercase().map(move |lc| (byte_idx, end_idx, lc))
+        })
+        .collect();
+
+    let qlen = query_lower.len();
+    if text_lower.len() < qlen {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    let mut i = 0;
+    while i + qlen <= text_lower.len() {
+        let mut matched = true;
+        for j in 0..qlen {
+            if text_lower[i + j].2 != query_lower[j] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            let start = text_lower[i].0;
+            let end = text_lower[i + qlen - 1].1;
+            matches.push((start, end));
+            i += qlen;
+            while i < text_lower.len() && text_lower[i].0 < end {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
+
 #[derive(Default)]
 struct EditorLayoutState {
     content_origin_x: Pixels,
@@ -398,13 +468,17 @@ struct EditorLayoutState {
 }
 
 /// Built-in multiline code editor with line numbers, auto-indent, multi-line selection,
-/// clipboard integration, and undo history.
+/// clipboard integration, undo/redo history, and in-file search.
 pub struct CodeEditor {
     focus_handle: FocusHandle,
     theme: SharedTheme,
     buffer: EditorBuffer,
     dragging: bool,
     layout_state: Rc<RefCell<EditorLayoutState>>,
+    search_open: bool,
+    search_query: String,
+    search_matches: Vec<(usize, usize)>,
+    active_match_idx: usize,
     on_save: Option<EditorCallback>,
     on_escape: Option<EditorCallback>,
     on_change: Option<EditorCallback>,
@@ -418,6 +492,10 @@ impl CodeEditor {
             buffer: EditorBuffer::new(initial_text),
             dragging: false,
             layout_state: Rc::new(RefCell::new(EditorLayoutState::default())),
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            active_match_idx: 0,
             on_save: None,
             on_escape: None,
             on_change: None,
@@ -445,6 +523,12 @@ impl CodeEditor {
 
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
         self.buffer.set_text(text);
+        if self.search_open {
+            self.recompute_search_matches(true);
+        } else {
+            self.search_matches.clear();
+            self.active_match_idx = 0;
+        }
         cx.notify();
     }
 
@@ -529,8 +613,94 @@ impl CodeEditor {
         }
     }
 
+    fn do_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.buffer.redo() {
+            self.notify_change(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn select_active_match(&mut self) {
+        if let Some(&(start, end)) = self.search_matches.get(self.active_match_idx) {
+            self.buffer.set_cursor_with_anchor(start);
+            self.buffer.set_cursor_keep_anchor(end);
+        }
+    }
+
+    fn recompute_search_matches(&mut self, jump_to_first: bool) {
+        self.search_matches =
+            find_matches_case_insensitive(self.buffer.text(), &self.search_query);
+        if self.search_matches.is_empty() {
+            self.active_match_idx = 0;
+            return;
+        }
+        if jump_to_first {
+            self.active_match_idx = 0;
+        } else {
+            let anchor_pos = self
+                .buffer
+                .selection_range()
+                .map(|(s, _)| s)
+                .unwrap_or_else(|| self.buffer.cursor());
+            self.active_match_idx = self
+                .search_matches
+                .iter()
+                .position(|&(s, _)| s >= anchor_pos)
+                .unwrap_or(0);
+        }
+        self.select_active_match();
+    }
+
+    fn open_search(&mut self, cx: &mut Context<Self>) {
+        self.search_open = true;
+        if let Some(selected) = self.buffer.selected_text() {
+            if !selected.is_empty() && selected.len() <= 100 && !selected.contains('\n') {
+                self.search_query = selected.to_string();
+            }
+        }
+        self.recompute_search_matches(true);
+        cx.notify();
+    }
+
+    fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.search_open = false;
+        cx.notify();
+    }
+
+    fn next_match(&mut self, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        self.active_match_idx = (self.active_match_idx + 1) % self.search_matches.len();
+        self.select_active_match();
+        cx.notify();
+    }
+
+    fn prev_match(&mut self, cx: &mut Context<Self>) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len();
+        self.active_match_idx = (self.active_match_idx + len - 1) % len;
+        self.select_active_match();
+        cx.notify();
+    }
+
+    fn paste_into_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let single_line = text.lines().next().unwrap_or("");
+            if !single_line.is_empty() {
+                self.search_query.push_str(single_line);
+                self.recompute_search_matches(false);
+                cx.notify();
+            }
+        }
+    }
+
     fn action_select_all(&mut self, _: &SelectAll, _window: &mut Window, cx: &mut Context<Self>) {
-        self.do_select_all(cx);
+        if !self.search_open {
+            self.do_select_all(cx);
+        }
         cx.stop_propagation();
     }
 
@@ -540,17 +710,32 @@ impl CodeEditor {
     }
 
     fn action_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        self.do_cut(window, cx);
+        if !self.search_open {
+            self.do_cut(window, cx);
+        }
         cx.stop_propagation();
     }
 
     fn action_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        self.do_paste(window, cx);
+        if self.search_open {
+            self.paste_into_search(cx);
+        } else {
+            self.do_paste(window, cx);
+        }
         cx.stop_propagation();
     }
 
     fn action_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
-        self.do_undo(window, cx);
+        if !self.search_open {
+            self.do_undo(window, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    fn action_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_open {
+            self.do_redo(window, cx);
+        }
         cx.stop_propagation();
     }
 
@@ -610,6 +795,63 @@ impl CodeEditor {
         let ks = &event.keystroke;
         let mods = ks.modifiers;
 
+        if mods.platform && ks.key.eq_ignore_ascii_case("f") {
+            self.open_search(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.search_open {
+            if mods.platform {
+                if ks.key.eq_ignore_ascii_case("v") {
+                    self.paste_into_search(cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            match ks.key.as_str() {
+                "escape" => {
+                    self.close_search(cx);
+                }
+                "enter" => {
+                    if mods.shift {
+                        self.prev_match(cx);
+                    } else {
+                        self.next_match(cx);
+                    }
+                }
+                "backspace" => {
+                    if self.search_query.pop().is_some() {
+                        self.recompute_search_matches(false);
+                        cx.notify();
+                    }
+                }
+                _ if !mods.control => {
+                    let ch = ks
+                        .key_char
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_control()))
+                        .or_else(|| {
+                            if ks.key == "space" {
+                                Some(" ")
+                            } else if ks.key.chars().count() == 1 {
+                                Some(ks.key.as_str())
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(text) = ch {
+                        self.search_query.push_str(text);
+                        self.recompute_search_matches(false);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if mods.platform {
             if ks.key.eq_ignore_ascii_case("a") {
                 self.do_select_all(cx);
@@ -632,7 +874,11 @@ impl CodeEditor {
                 return;
             }
             if ks.key.eq_ignore_ascii_case("z") {
-                self.do_undo(window, cx);
+                if mods.shift {
+                    self.do_redo(window, cx);
+                } else {
+                    self.do_undo(window, cx);
+                }
                 cx.stop_propagation();
                 return;
             }
@@ -924,6 +1170,13 @@ impl Render for CodeEditor {
         }
 
         let layout_state = self.layout_state.clone();
+        let search_open = self.search_open;
+        let search_query = self.search_query.clone();
+        let match_counter: SharedString = if self.search_matches.is_empty() {
+            "0/0".into()
+        } else {
+            format!("{}/{}", self.active_match_idx + 1, self.search_matches.len()).into()
+        };
 
         div()
             .id(("code-editor", cx.entity_id().as_u64() as usize))
@@ -931,42 +1184,190 @@ impl Render for CodeEditor {
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .bg(palette.input_bg)
-            .font_family("Menlo")
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
-            .cursor_text()
             .on_action(cx.listener(Self::action_select_all))
             .on_action(cx.listener(Self::action_copy))
             .on_action(cx.listener(Self::action_cut))
             .on_action(cx.listener(Self::action_paste))
             .on_action(cx.listener(Self::action_undo))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
-            .on_mouse_move(cx.listener(Self::handle_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_action(cx.listener(Self::action_redo))
             .on_key_down(cx.listener(Self::handle_key_down))
+            .when(search_open, |el| {
+                let query_display = if search_query.is_empty() {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(div().w(px(1.5)).h(px(13.0)).bg(palette.accent))
+                        .child(
+                            div()
+                                .text_color(palette.text_muted)
+                                .child("Type to search..."),
+                        )
+                } else {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_color(palette.text)
+                                .child(SharedString::from(search_query.clone())),
+                        )
+                        .child(div().w(px(1.5)).h(px(13.0)).bg(palette.accent))
+                };
+
+                el.child(
+                    div()
+                        .w_full()
+                        .h(px(32.0))
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .bg(palette.surface)
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(palette.text_muted)
+                                .child("Find:"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(palette.input_bg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(query_display),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(palette.input_bg)
+                                .text_color(palette.text_muted)
+                                .text_size(px(11.0))
+                                .child(match_counter),
+                        )
+                        .child(
+                            div()
+                                .id("editor-search-prev")
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_color(palette.text_muted)
+                                .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.prev_match(cx);
+                                    }),
+                                )
+                                .child("▲"),
+                        )
+                        .child(
+                            div()
+                                .id("editor-search-next")
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_color(palette.text_muted)
+                                .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.next_match(cx);
+                                    }),
+                                )
+                                .child("▼"),
+                        )
+                        .child(
+                            div()
+                                .id("editor-search-close")
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_color(palette.text_muted)
+                                .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_search(cx);
+                                    }),
+                                )
+                                .child("✕"),
+                        ),
+                )
+            })
             .child(
                 div()
-                    .relative()
+                    .id(("code-editor-scroll", cx.entity_id().as_u64() as usize))
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .min_h_full()
-                    .flex()
-                    .flex_col()
+                    .overflow_y_scroll()
+                    .font_family("Menlo")
+                    .text_size(px(FONT_SIZE))
+                    .line_height(px(LINE_HEIGHT))
+                    .cursor_text()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+                    .on_mouse_move(cx.listener(Self::handle_mouse_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_mouse_up))
                     .child(
-                        canvas(
-                            move |bounds: Bounds<Pixels>, _window: &mut Window, _cx: &mut App| {
-                                let mut state = layout_state.borrow_mut();
-                                state.content_origin_x = bounds.origin.x;
-                                state.content_origin_y = bounds.origin.y;
-                            },
-                            |_bounds, _prepaint, _window, _cx| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .children(line_rows),
+                        div()
+                            .relative()
+                            .w_full()
+                            .min_h_full()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                canvas(
+                                    move |bounds: Bounds<Pixels>,
+                                          _window: &mut Window,
+                                          _cx: &mut App| {
+                                        let mut state = layout_state.borrow_mut();
+                                        state.content_origin_x = bounds.origin.x;
+                                        state.content_origin_y = bounds.origin.y;
+                                    },
+                                    |_bounds, _prepaint, _window, _cx| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .children(line_rows),
+                    ),
             )
     }
 }
@@ -1077,5 +1478,68 @@ mod tests {
         // Move up to line 2 ("world" has 5 chars -> col 5)
         buf.move_up(false);
         assert_eq!(buf.cursor_line_col(), (2, 5));
+    }
+
+    #[test]
+    fn editor_redo_restores_undone_changes_and_clears_on_edit() {
+        let mut buf = EditorBuffer::new("hello".to_string());
+        buf.move_file_end(false);
+        buf.insert_str(" world");
+        buf.insert_str("!");
+        assert_eq!(buf.text(), "hello world!");
+        assert!(!buf.redo());
+
+        // Undo twice
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "hello world");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "hello");
+
+        // Redo restores both changes in order
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "hello world");
+        assert_eq!(buf.cursor(), "hello world".len());
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "hello world!");
+        assert_eq!(buf.cursor(), "hello world!".len());
+        assert!(!buf.redo());
+
+        // Undo once then perform a new edit -> redo stack must be cleared
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "hello world");
+        buf.insert_str("?");
+        assert_eq!(buf.text(), "hello world?");
+        assert!(!buf.redo());
+
+        // set_text clears redo stack
+        assert!(buf.undo());
+        assert!(!buf.redo_stack.is_empty());
+        buf.set_text("fresh".to_string());
+        assert!(!buf.redo());
+    }
+
+    #[test]
+    fn find_matches_case_insensitive_ascii_and_empty() {
+        assert!(find_matches_case_insensitive("", "foo").is_empty());
+        assert!(find_matches_case_insensitive("hello world", "").is_empty());
+        assert!(find_matches_case_insensitive("", "").is_empty());
+        assert!(find_matches_case_insensitive("abc", "abcd").is_empty());
+
+        let text = "Foo bar FOO\nbaz foo";
+        let matches = find_matches_case_insensitive(text, "foo");
+        assert_eq!(matches, vec![(0, 3), (8, 11), (16, 19)]);
+        for &(s, e) in &matches {
+            assert!(text[s..e].eq_ignore_ascii_case("foo"));
+        }
+
+        // Non-overlapping matches
+        assert_eq!(find_matches_case_insensitive("aaaaa", "aa"), vec![(0, 2), (2, 4)]);
+
+        // UTF-8 safe matching with accented & multi-byte chars
+        let utf8_text = "🚀 Café and CAFÉ";
+        let utf8_matches = find_matches_case_insensitive(utf8_text, "café");
+        assert_eq!(utf8_matches.len(), 2);
+        assert_eq!(&utf8_text[utf8_matches[0].0..utf8_matches[0].1], "Café");
+        assert_eq!(&utf8_text[utf8_matches[1].0..utf8_matches[1].1], "CAFÉ");
     }
 }

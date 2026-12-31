@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, WeakEntity, Window, div, prelude::FluentBuilder, px,
+    App, AppContext, Context, CursorStyle, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    div, prelude::FluentBuilder, px,
 };
 use tc_core::{
     AuthMethod, ForwardType, Group, HighlightRule, Host, HostViewMode, KnownHost, LocalEditor,
@@ -126,6 +127,23 @@ impl TabItem {
     pub fn is_vault(&self) -> bool {
         matches!(self.content, TabContent::Vault)
     }
+}
+
+/// Active drag operation for resizing split panes or the SSH/SFTP divider.
+#[derive(Debug, Clone)]
+pub(crate) enum ShellResizeDrag {
+    SshSftp {
+        tab_id: usize,
+        start_y: f32,
+        start_height: f32,
+    },
+    TerminalSplit {
+        tab_id: usize,
+        path: Vec<bool>,
+        axis: SplitAxis,
+        start_pos: f32,
+        start_ratio: f32,
+    },
 }
 
 /// Root GPUI view for SunTerm.
@@ -256,6 +274,9 @@ pub struct AppShell {
     pub(crate) update_status: UpdateUiState,
     pub(crate) update_modal_open: bool,
     _update_check_task: gpui::Task<()>,
+
+    // Active splitter drag state
+    pub(crate) active_resize: Option<ShellResizeDrag>,
 }
 
 impl AppShell {
@@ -953,6 +974,7 @@ impl AppShell {
             update_status: UpdateUiState::Idle,
             update_modal_open: false,
             _update_check_task: update_check_task,
+            active_resize: None,
         }
     }
 
@@ -1265,6 +1287,32 @@ impl AppShell {
         }
     }
 
+    fn create_terminal_view(
+        &self,
+        title: SharedString,
+        backend: Arc<dyn SessionBackend>,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalView> {
+        let tokio_handle = self.tokio_rt.handle().clone();
+        let scheme = self.terminal_scheme;
+        let prefs = self.terminal_prefs.clone();
+        let rules = self.highlight_rules.clone();
+        let shell_weak = cx.entity().downgrade();
+        cx.new(|cx| {
+            let mut view = TerminalView::new(title, backend, tokio_handle, scheme, cx)
+                .on_font_size_change(move |size, _, cx| {
+                    let _ = shell_weak.update(cx, |shell, cx| {
+                        let mut p = shell.terminal_prefs.clone();
+                        p.set_font_size_px(size);
+                        shell.apply_terminal_prefs(p, cx);
+                    });
+                });
+            view.set_prefs(prefs, cx);
+            view.set_highlight_rules(rules, cx);
+            view
+        })
+    }
+
     pub(crate) fn open_terminal_tab(
         &mut self,
         title: impl Into<SharedString>,
@@ -1273,16 +1321,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let title: SharedString = title.into();
-        let tokio_handle = self.tokio_rt.handle().clone();
-        let scheme = self.terminal_scheme;
-        let prefs = self.terminal_prefs.clone();
-        let rules = self.highlight_rules.clone();
-        let term_view = cx.new(|cx| {
-            let mut view = TerminalView::new(title.clone(), backend, tokio_handle, scheme, cx);
-            view.set_prefs(prefs, cx);
-            view.set_highlight_rules(rules, cx);
-            view
-        });
+        let term_view = self.create_terminal_view(title.clone(), backend, cx);
 
         if let Some(win) = window {
             let fh = term_view.read(cx).focus_handle(cx);
@@ -1312,16 +1351,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let title: SharedString = title.into();
-        let tokio_handle = self.tokio_rt.handle().clone();
-        let scheme = self.terminal_scheme;
-        let prefs = self.terminal_prefs.clone();
-        let rules = self.highlight_rules.clone();
-        let term_view = cx.new(|cx| {
-            let mut view = TerminalView::new(title.clone(), backend, tokio_handle, scheme, cx);
-            view.set_prefs(prefs, cx);
-            view.set_highlight_rules(rules, cx);
-            view
-        });
+        let term_view = self.create_terminal_view(title.clone(), backend, cx);
 
         let monitor = HostMonitor::start(conn, Duration::from_secs(3), self.tokio_rt.handle());
         let id = self.next_tab_id;
@@ -1736,23 +1766,8 @@ impl AppShell {
                             } else {
                                 backend
                             };
-                            let tokio_handle = shell.tokio_rt.handle().clone();
-                            let scheme = shell.terminal_scheme;
-                            let prefs = shell.terminal_prefs.clone();
-                            let rules = shell.highlight_rules.clone();
                             let title: SharedString = label.into();
-                            let new_view = cx.new(|cx| {
-                                let mut view = TerminalView::new(
-                                    title.clone(),
-                                    backend,
-                                    tokio_handle,
-                                    scheme,
-                                    cx,
-                                );
-                                view.set_prefs(prefs, cx);
-                                view.set_highlight_rules(rules, cx);
-                                view
-                            });
+                            let new_view = shell.create_terminal_view(title.clone(), backend, cx);
                             if let Some(tab) = shell.tabs.iter_mut().find(|t| t.id == active_id) {
                                 if let TabContent::Terminal(term_tab) = &mut tab.content {
                                     term_tab.split_active(axis, title, new_view);
@@ -1778,17 +1793,8 @@ impl AppShell {
             }
         };
 
-        let tokio_handle = self.tokio_rt.handle().clone();
-        let scheme = self.terminal_scheme;
-        let prefs = self.terminal_prefs.clone();
-        let rules = self.highlight_rules.clone();
         let title: SharedString = "Local zsh".into();
-        let new_view = cx.new(|cx| {
-            let mut view = TerminalView::new(title.clone(), backend, tokio_handle, scheme, cx);
-            view.set_prefs(prefs, cx);
-            view.set_highlight_rules(rules, cx);
-            view
-        });
+        let new_view = self.create_terminal_view(title.clone(), backend, cx);
         let fh = new_view.read(cx).focus_handle(cx);
 
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active_id) {
@@ -1931,23 +1937,8 @@ impl AppShell {
                         } else {
                             backend
                         };
-                        let tokio_handle = shell.tokio_rt.handle().clone();
-                        let scheme = shell.terminal_scheme;
-                        let prefs = shell.terminal_prefs.clone();
-                        let rules = shell.highlight_rules.clone();
                         let title: SharedString = label.clone().into();
-                        let new_view = cx.new(|cx| {
-                            let mut view = TerminalView::new(
-                                title.clone(),
-                                backend,
-                                tokio_handle,
-                                scheme,
-                                cx,
-                            );
-                            view.set_prefs(prefs, cx);
-                            view.set_highlight_rules(rules, cx);
-                            view
-                        });
+                        let new_view = shell.create_terminal_view(title.clone(), backend, cx);
 
                         let monitor = HostMonitor::start(
                             conn,
@@ -2583,6 +2574,7 @@ impl AppShell {
                 let broadcast = term_tab.broadcast_input;
                 let weak_sel = cx.entity().downgrade();
                 let weak_close = cx.entity().downgrade();
+                let weak_resize = cx.entity().downgrade();
 
                 let on_select = move |pane_id: PaneId, window: &mut Window, cx: &mut App| {
                     let _ = weak_sel.update(cx, |shell, cx| {
@@ -2594,6 +2586,33 @@ impl AppShell {
                         shell.close_pane(tab_id, pane_id, cx);
                     });
                 };
+                let on_split_drag = move |path: Vec<bool>,
+                                          axis: SplitAxis,
+                                          start_pos: f32,
+                                          start_ratio: f32,
+                                          is_double_click: bool,
+                                          _window: &mut Window,
+                                          cx: &mut App| {
+                    let _ = weak_resize.update(cx, |shell, cx| {
+                        if is_double_click {
+                            if let Some(tab) = shell.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                if let TabContent::Terminal(tt) = &mut tab.content {
+                                    tt.root.set_ratio_at_path(&path, 0.5);
+                                }
+                            }
+                            shell.active_resize = None;
+                        } else {
+                            shell.active_resize = Some(ShellResizeDrag::TerminalSplit {
+                                tab_id,
+                                path,
+                                axis,
+                                start_pos,
+                                start_ratio,
+                            });
+                        }
+                        cx.notify();
+                    });
+                };
 
                 let tree_el = term_tab.render_node(
                     &term_tab.root,
@@ -2601,6 +2620,7 @@ impl AppShell {
                     palette,
                     &on_select,
                     &on_close,
+                    &on_split_drag,
                 );
 
                 let snippets_drawer_open = self.active_drawer == ActiveDrawer::TerminalSnippets;
@@ -2807,6 +2827,11 @@ impl AppShell {
                 } else {
                     None
                 };
+                let sftp_height = term_tab.sftp_height_px;
+                let dragging_sftp_divider = matches!(
+                    self.active_resize,
+                    Some(ShellResizeDrag::SshSftp { tab_id: tid, .. }) if tid == tab_id
+                );
 
                 container.child(
                     div()
@@ -2847,15 +2872,71 @@ impl AppShell {
                                 .child(tree_el),
                         )
                         .when_some(sftp_panel, |el, sftp_view| {
+                            let sftp_div_group =
+                                SharedString::from(format!("ssh-sftp-divider-group-{tab_id}"));
                             el.child(
+                                div()
+                                    .id(("ssh-sftp-divider", tab_id))
+                                    .group(sftp_div_group.clone())
+                                    .h(px(8.0))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(palette.bg)
+                                    .cursor(CursorStyle::ResizeUpDown)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(
+                                            move |this, event: &MouseDownEvent, _window, cx| {
+                                                cx.stop_propagation();
+                                                if event.click_count == 2 {
+                                                    if let Some(tab) = this
+                                                        .tabs
+                                                        .iter_mut()
+                                                        .find(|t| t.id == tab_id)
+                                                    {
+                                                        if let TabContent::Terminal(tt) =
+                                                            &mut tab.content
+                                                        {
+                                                            tt.sftp_height_px = 320.0;
+                                                        }
+                                                    }
+                                                    this.active_resize = None;
+                                                } else {
+                                                    this.active_resize =
+                                                        Some(ShellResizeDrag::SshSftp {
+                                                            tab_id,
+                                                            start_y: f32::from(event.position.y),
+                                                            start_height: sftp_height,
+                                                        });
+                                                }
+                                                cx.notify();
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(2.0))
+                                            .w_full()
+                                            .bg(if dragging_sftp_divider {
+                                                palette.accent
+                                            } else {
+                                                palette.border
+                                            })
+                                            .group_hover(sftp_div_group, |s| {
+                                                s.bg(palette.accent)
+                                            }),
+                                    ),
+                            )
+                            .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .flex_1()
-                                    .min_h(px(220.0))
+                                    .h(px(sftp_height))
+                                    .flex_shrink_0()
                                     .w_full()
-                                    .border_t_2()
-                                    .border_color(palette.border)
                                     .overflow_hidden()
                                     .child(sftp_view),
                             )
@@ -3223,6 +3304,81 @@ impl Render for AppShell {
         div()
             .relative()
             .track_focus(&self.focus_handle)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                let Some(drag) = this.active_resize.clone() else {
+                    return;
+                };
+                let vp = window.viewport_size();
+                match drag {
+                    ShellResizeDrag::SshSftp {
+                        tab_id,
+                        start_y,
+                        start_height,
+                    } => {
+                        let delta_y = start_y - f32::from(event.position.y);
+                        let max_h = (f32::from(vp.height) - 200.0).max(200.0);
+                        if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            if let TabContent::Terminal(tt) = &mut tab.content {
+                                tt.sftp_height_px = (start_height + delta_y).clamp(160.0, max_h);
+                                cx.notify();
+                            }
+                        }
+                    }
+                    ShellResizeDrag::TerminalSplit {
+                        tab_id,
+                        path,
+                        axis,
+                        start_pos,
+                        start_ratio,
+                    } => {
+                        let sidebar_open = this.sidebar_open;
+                        if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            if let TabContent::Terminal(tt) = &mut tab.content {
+                                let extent = match axis {
+                                    SplitAxis::Horizontal => {
+                                        let w = f32::from(vp.width)
+                                            - if sidebar_open { 220.0 } else { 0.0 };
+                                        w.max(240.0)
+                                    }
+                                    SplitAxis::Vertical => {
+                                        let sftp_extra = if tt.show_sftp {
+                                            tt.sftp_height_px + 8.0
+                                        } else {
+                                            0.0
+                                        };
+                                        (f32::from(vp.height) - 100.0 - sftp_extra).max(240.0)
+                                    }
+                                };
+                                let delta = match axis {
+                                    SplitAxis::Horizontal => {
+                                        f32::from(event.position.x) - start_pos
+                                    }
+                                    SplitAxis::Vertical => f32::from(event.position.y) - start_pos,
+                                };
+                                tt.root
+                                    .set_ratio_at_path(&path, start_ratio + delta / extent);
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                    if this.active_resize.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                    if this.active_resize.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
                 let key = event.keystroke.key.as_str();
                 if key == "escape" {

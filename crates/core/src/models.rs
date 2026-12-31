@@ -423,6 +423,10 @@ pub enum HostViewMode {
     List,
 }
 
+fn default_font_size_x10() -> u16 {
+    135
+}
+
 /// Non-secret user preferences for terminal behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalPrefs {
@@ -434,6 +438,10 @@ pub struct TerminalPrefs {
     pub cmd_click_url: bool,
     #[serde(default = "default_true")]
     pub highlight_enabled: bool,
+    #[serde(default = "default_true")]
+    pub confirm_multiline_paste: bool,
+    #[serde(default = "default_font_size_x10")]
+    pub font_size_x10: u16,
     #[serde(default)]
     pub local_editor: LocalEditor,
     #[serde(default)]
@@ -446,6 +454,16 @@ pub struct TerminalPrefs {
     pub skipped_update_version: Option<String>,
 }
 
+impl TerminalPrefs {
+    pub fn font_size_px(&self) -> f32 {
+        (self.font_size_x10 as f32 / 10.0).clamp(9.0, 28.0)
+    }
+
+    pub fn set_font_size_px(&mut self, px: f32) {
+        self.font_size_x10 = (px.clamp(9.0, 28.0) * 10.0).round() as u16;
+    }
+}
+
 impl Default for TerminalPrefs {
     fn default() -> Self {
         Self {
@@ -453,6 +471,8 @@ impl Default for TerminalPrefs {
             right_click_paste: true,
             cmd_click_url: true,
             highlight_enabled: true,
+            confirm_multiline_paste: true,
+            font_size_x10: default_font_size_x10(),
             local_editor: LocalEditor::SystemDefault,
             accent_color: AccentColor::default(),
             host_view_mode: HostViewMode::default(),
