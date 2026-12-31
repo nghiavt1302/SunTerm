@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,6 +74,20 @@ impl GridMetrics {
     fn line_text(&self, row: usize) -> Option<&str> {
         self.lines.get(row).map(String::as_str)
     }
+}
+
+/// Convert a viewport row (`0..rows`) and `display_offset` to a grid line index
+/// (`< 0` for scrollback history, `0..rows` for active screen).
+pub fn viewport_to_grid_line(vp_row: usize, display_offset: usize) -> i32 {
+    vp_row as i32 - display_offset as i32
+}
+
+/// Normalize `(a, b)` grid selection coordinates so `start <= end`.
+pub fn normalize_grid_selection(
+    a: (i32, usize),
+    b: (i32, usize),
+) -> ((i32, usize), (i32, usize)) {
+    if a <= b { (a, b) } else { (b, a) }
 }
 
 /// Normalize `(anchor, end)` viewport coordinates so `start <= end`.
@@ -191,9 +205,13 @@ pub struct TerminalView {
     font_size: f32,
     prefs: TerminalPrefs,
     highlight_rules: Vec<CompiledHighlightRule>,
-    selection_anchor: Option<(usize, usize)>,
-    selection_end: Option<(usize, usize)>,
+    selection_anchor: Option<(i32, usize)>,
+    selection_end: Option<(i32, usize)>,
     selecting: bool,
+    last_drag_pos: Option<Point<Pixels>>,
+    last_history_size: usize,
+    autoscroll_delta: Arc<AtomicI32>,
+    autoscroll_task: Option<gpui::Task<()>>,
     grid_metrics: Arc<Mutex<GridMetrics>>,
     hovered_url: Option<(usize, UrlMatch)>,
     copied_notice: bool,
@@ -259,9 +277,12 @@ impl TerminalView {
                 redraw_flag_ui.store(false, Ordering::Release);
 
                 let update_ok = this.update(cx, |view, cx| {
+                    let mut saw_redraw = false;
                     for update in batch {
                         match update {
-                            UiUpdate::Redraw => {}
+                            UiUpdate::Redraw => {
+                                saw_redraw = true;
+                            }
                             UiUpdate::StateChanged(state) => {
                                 view.state = state;
                             }
@@ -273,6 +294,28 @@ impl TerminalView {
                                 view.state = SessionState::Disconnected;
                             }
                         }
+                    }
+                    if saw_redraw {
+                        let new_history = view.engine.history_size();
+                        let min_line = -(new_history as i32);
+                        let delta = new_history.saturating_sub(view.last_history_size);
+                        if delta > 0 && view.engine.display_offset() == 0 {
+                            if let Some(anchor) = view.selection_anchor.as_mut() {
+                                anchor.0 = anchor.0.saturating_sub(delta as i32);
+                            }
+                            if !view.selecting {
+                                if let Some(end) = view.selection_end.as_mut() {
+                                    end.0 = end.0.saturating_sub(delta as i32);
+                                }
+                            }
+                        }
+                        if let Some(anchor) = view.selection_anchor.as_mut() {
+                            anchor.0 = anchor.0.max(min_line);
+                        }
+                        if let Some(end) = view.selection_end.as_mut() {
+                            end.0 = end.0.max(min_line);
+                        }
+                        view.last_history_size = new_history;
                     }
                     // Refresh search matches if search bar is open.
                     if view.search_open && !view.search_query.is_empty() {
@@ -306,6 +349,10 @@ impl TerminalView {
             selection_anchor: None,
             selection_end: None,
             selecting: false,
+            last_drag_pos: None,
+            last_history_size: 0,
+            autoscroll_delta: Arc::new(AtomicI32::new(0)),
+            autoscroll_task: None,
             grid_metrics: Arc::new(Mutex::new(GridMetrics::default())),
             hovered_url: None,
             copied_notice: false,
@@ -415,9 +462,13 @@ impl TerminalView {
         if anchor == end {
             return None;
         }
-        let metrics = self.grid_metrics.lock().ok()?;
-        let text = extract_selected_text(&metrics.lines, anchor, end);
+        let text = self.engine.extract_text_range(anchor, end);
         if text.is_empty() { None } else { Some(text) }
+    }
+
+    fn stop_autoscroll(&mut self) {
+        self.autoscroll_delta.store(0, Ordering::Relaxed);
+        self.autoscroll_task = None;
     }
 
     fn show_copied_toast(&mut self, cx: &mut Context<Self>) {
@@ -478,12 +529,17 @@ impl TerminalView {
             }
         }
 
+        let display_offset = self.engine.display_offset();
+        let grid_line = viewport_to_grid_line(cell.0, display_offset);
+
         // Double-click selects word under cursor.
         if event.click_count == 2 {
             if let Some(line) = line_text.as_deref() {
                 if let Some((start_col, end_col)) = word_bounds_at_col(line, cell.1) {
-                    self.selection_anchor = Some((cell.0, start_col));
-                    self.selection_end = Some((cell.0, end_col));
+                    self.stop_autoscroll();
+                    self.last_drag_pos = None;
+                    self.selection_anchor = Some((grid_line, start_col));
+                    self.selection_end = Some((grid_line, end_col));
                     self.selecting = false;
                     if self.prefs.copy_on_select {
                         if let Some(text) = self.selected_text() {
@@ -497,9 +553,11 @@ impl TerminalView {
             }
         }
 
-        self.selection_anchor = Some(cell);
-        self.selection_end = Some(cell);
+        self.stop_autoscroll();
+        self.selection_anchor = Some((grid_line, cell.1));
+        self.selection_end = Some((grid_line, cell.1));
         self.selecting = true;
+        self.last_drag_pos = Some(event.position);
         cx.notify();
     }
 
@@ -521,7 +579,7 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (cell, line_text) = {
+        let (cell, line_text, origin_y, grid_bottom_y) = {
             let Ok(metrics) = self.grid_metrics.lock() else {
                 return;
             };
@@ -531,14 +589,102 @@ impl TerminalView {
             } else {
                 None
             };
-            (cell, line)
+            let origin_y = f32::from(metrics.origin.y);
+            let grid_bottom_y = origin_y + (metrics.rows as f32) * f32::from(metrics.line_height);
+            (cell, line, origin_y, grid_bottom_y)
         };
 
         let mut changed = false;
 
-        if self.selecting && self.selection_end != Some(cell) {
-            self.selection_end = Some(cell);
-            changed = true;
+        if self.selecting {
+            self.last_drag_pos = Some(event.position);
+            let display_offset = self.engine.display_offset();
+            let new_end = (viewport_to_grid_line(cell.0, display_offset), cell.1);
+            if self.selection_end != Some(new_end) {
+                self.selection_end = Some(new_end);
+                changed = true;
+            }
+
+            let mouse_y = f32::from(event.position.y);
+            let scroll_delta = if mouse_y < origin_y {
+                let dist = origin_y - mouse_y;
+                if dist > 60.0 {
+                    3
+                } else if dist > 24.0 {
+                    2
+                } else {
+                    1
+                }
+            } else if mouse_y > grid_bottom_y {
+                let dist = mouse_y - grid_bottom_y;
+                if dist > 60.0 {
+                    -3
+                } else if dist > 24.0 {
+                    -2
+                } else {
+                    -1
+                }
+            } else {
+                0
+            };
+
+            if scroll_delta != 0 {
+                self.autoscroll_delta.store(scroll_delta, Ordering::Relaxed);
+                if self.autoscroll_task.is_none() {
+                    let delta_shared = self.autoscroll_delta.clone();
+                    self.autoscroll_task =
+                        Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(55))
+                                    .await;
+                                let delta = delta_shared.load(Ordering::Relaxed);
+                                if delta == 0 {
+                                    break;
+                                }
+                                let keep_going = this.update(cx, |view, cx| {
+                                    if !view.selecting {
+                                        return false;
+                                    }
+                                    view.engine.scroll_display(delta);
+                                    let new_offset = view.engine.display_offset();
+                                    let (rows, last_col) = if let Ok(metrics) =
+                                        view.grid_metrics.lock()
+                                    {
+                                        let col = view
+                                            .last_drag_pos
+                                            .map(|pos| metrics.pos_to_cell(pos).1)
+                                            .unwrap_or_else(|| {
+                                                view.selection_end.map(|e| e.1).unwrap_or(0)
+                                            });
+                                        (metrics.rows, col)
+                                    } else {
+                                        (
+                                            view.engine.dimensions().1,
+                                            view.selection_end.map(|e| e.1).unwrap_or(0),
+                                        )
+                                    };
+                                    let edge_row = if delta > 0 {
+                                        0
+                                    } else {
+                                        rows.saturating_sub(1)
+                                    };
+                                    view.selection_end = Some((
+                                        viewport_to_grid_line(edge_row, new_offset),
+                                        last_col,
+                                    ));
+                                    cx.notify();
+                                    true
+                                });
+                                if !matches!(keep_going, Ok(true)) {
+                                    break;
+                                }
+                            }
+                        }));
+                }
+            } else {
+                self.stop_autoscroll();
+            }
         }
 
         let new_hover = if self.prefs.cmd_click_url && event.modifiers.platform {
@@ -566,6 +712,9 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stop_autoscroll();
+        self.last_drag_pos = None;
+
         if !self.selecting {
             return;
         }
@@ -711,6 +860,16 @@ impl TerminalView {
         };
         if delta != 0 {
             self.engine.scroll_display(delta);
+            if self.selecting {
+                if let Some(pos) = self.last_drag_pos {
+                    if let Ok(metrics) = self.grid_metrics.lock() {
+                        let (vp_row, col) = metrics.pos_to_cell(pos);
+                        let new_offset = self.engine.display_offset();
+                        self.selection_end =
+                            Some((viewport_to_grid_line(vp_row, new_offset), col));
+                    }
+                }
+            }
             cx.notify();
         }
     }
@@ -812,7 +971,7 @@ impl Render for TerminalView {
             Vec::new()
         };
         let selection = match (self.selection_anchor, self.selection_end) {
-            (Some(a), Some(b)) if a != b => Some(normalize_selection(a, b)),
+            (Some(a), Some(b)) if a != b => Some(normalize_grid_selection(a, b)),
             _ => None,
         };
         let hovered_url = self.hovered_url.clone();
@@ -985,7 +1144,7 @@ fn prepaint_terminal(
     active_match_idx: usize,
     is_focused: bool,
     highlight_rules: &[CompiledHighlightRule],
-    selection: Option<((usize, usize), (usize, usize))>,
+    selection: Option<((i32, usize), (i32, usize))>,
     hovered_url: Option<&(usize, UrlMatch)>,
     grid_metrics: &Arc<Mutex<GridMetrics>>,
 ) -> TerminalPrepaint {
@@ -1067,12 +1226,13 @@ fn prepaint_terminal(
             });
         }
 
-        // Selection highlight quad for this row.
-        if let Some(((s_row, s_col), (e_row, e_col))) = selection {
-            if line.row >= s_row && line.row <= e_row {
-                let col_start = if line.row == s_row { s_col } else { 0 };
-                let col_end = if line.row == e_row {
-                    e_col
+        // Selection highlight quad for this row (projected from grid coordinates).
+        if let Some(((start_line, start_col), (end_line, end_col))) = selection {
+            let gl = viewport_to_grid_line(line.row, snapshot.display_offset);
+            if gl >= start_line && gl <= end_line {
+                let col_start = if gl == start_line { start_col } else { 0 };
+                let col_end = if gl == end_line {
+                    end_col
                 } else {
                     snapshot.cols
                 };

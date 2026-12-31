@@ -374,4 +374,49 @@ mod tests {
         // Already at bottom with no prompt below viewport top.
         assert!(!engine.jump_to_next_prompt());
     }
+
+    #[test]
+    fn engine_extract_text_range_across_scrollback_and_viewport() {
+        let engine = TerminalEngine::new(40, 4);
+        // Push 10 lines into a 4-row viewport:
+        // Lines 0..=5 scroll into history (grid lines -6..=-1),
+        // Lines 6..=9 occupy the active viewport (grid lines 0..=3).
+        for i in 0..10 {
+            if i < 9 {
+                engine.feed_bytes(format!("line-{i:02} payload-text\r\n").as_bytes());
+            } else {
+                engine.feed_bytes(format!("line-{i:02} payload-text").as_bytes());
+            }
+        }
+
+        assert_eq!(engine.history_size(), 6);
+        assert_eq!(engine.display_offset(), 0);
+        assert_eq!(engine.snapshot().history_size, 6);
+
+        let expected = [
+            "line-01 payload-text",
+            "line-02 payload-text",
+            "line-03 payload-text",
+            "line-04 payload-text",
+            "line-05 payload-text",
+            "line-06 payload-text",
+            "line-07 payload-text",
+            "line-08 pa",
+        ]
+        .join("\n");
+
+        // Forward selection spanning scrollback (-5) through viewport (2, col 10).
+        assert_eq!(engine.extract_text_range((-5, 0), (2, 10)), expected);
+
+        // Reversed anchor/end produces identical text.
+        assert_eq!(engine.extract_text_range((2, 10), (-5, 0)), expected);
+
+        // Equal anchor and end returns empty string.
+        assert_eq!(engine.extract_text_range((-2, 4), (-2, 4)), "");
+
+        // Out-of-bounds coordinates clamp cleanly without panicking.
+        let full = engine.extract_text_range((-1000, 0), (1000, 500));
+        assert!(full.starts_with("line-00 payload-text\n"));
+        assert!(full.ends_with("\nline-09 payload-text"));
+    }
 }

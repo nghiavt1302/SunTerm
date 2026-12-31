@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod drawers;
+pub mod file_editor;
 pub mod quick_connect;
 pub mod sftp_view;
 pub mod shell;
@@ -18,6 +19,7 @@ pub use actions::{
     ToggleTheme, Undo,
 };
 pub use drawers::{ActiveDrawer, ConfirmDeleteTarget, ToastNotice};
+pub use file_editor::CodeEditor;
 pub use quick_connect::{PaletteItem, build_palette_items, fuzzy_match};
 pub use sftp_view::SftpTabView;
 pub use shell::{AppShell, SidebarSection, TabContent, TabItem};

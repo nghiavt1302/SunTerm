@@ -123,6 +123,7 @@ pub struct TerminalSnapshot {
     pub cursor: Option<SnapshotCursor>,
     pub title: Option<String>,
     pub display_offset: usize,
+    pub history_size: usize,
     pub app_cursor_mode: bool,
     pub bracketed_paste_mode: bool,
 }
@@ -255,6 +256,81 @@ impl TerminalEngine {
             .unwrap_or((80, 24))
     }
 
+    /// Current viewport scroll offset into scrollback history (`0` = live bottom).
+    pub fn display_offset(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|inner| inner.term.grid().display_offset())
+            .unwrap_or(0)
+    }
+
+    /// Number of lines currently stored in scrollback history above the active viewport.
+    pub fn history_size(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|inner| inner.term.grid().history_size())
+            .unwrap_or(0)
+    }
+
+    /// Extract plain text across scrollback history and active viewport using grid coordinates.
+    ///
+    /// Coordinates are `(grid_line, col)` where `grid_line < 0` addresses scrollback history
+    /// (`-(history_size as i32)..0`) and `0..rows as i32` addresses the active screen.
+    /// The end column is exclusive. Out-of-bounds coordinates are safely clamped.
+    pub fn extract_text_range(&self, anchor: (i32, usize), end: (i32, usize)) -> String {
+        let ((start_line, start_col), (end_line, end_col)) = if anchor <= end {
+            (anchor, end)
+        } else {
+            (end, anchor)
+        };
+        if (start_line, start_col) == (end_line, end_col) {
+            return String::new();
+        }
+
+        let Ok(inner) = self.inner.lock() else {
+            return String::new();
+        };
+
+        let grid = inner.term.grid();
+        let screen_lines = grid.screen_lines();
+        let cols = grid.columns();
+        if screen_lines == 0 || cols == 0 {
+            return String::new();
+        }
+
+        let min_line = -(grid.history_size() as i32);
+        let max_line = screen_lines as i32 - 1;
+
+        let start_line = start_line.clamp(min_line, max_line);
+        let end_line = end_line.clamp(min_line, max_line);
+        let start_col = start_col.min(cols);
+        let end_col = end_col.min(cols);
+
+        if start_line == end_line && start_col >= end_col {
+            return String::new();
+        }
+
+        let mut lines = Vec::with_capacity((end_line - start_line + 1) as usize);
+        for line_idx in start_line..=end_line {
+            let row = &grid[Line(line_idx)];
+            let row_start = if line_idx == start_line { start_col } else { 0 };
+            let row_end = if line_idx == end_line { end_col } else { cols };
+
+            let mut line_text = String::with_capacity(row_end.saturating_sub(row_start));
+            for col in row_start..row_end {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                line_text.push(ch);
+            }
+            lines.push(line_text.trim_end().to_string());
+        }
+
+        lines.join("\n")
+    }
+
     /// Scroll the viewport display by `delta_lines` (positive = scroll up into history,
     /// negative = scroll down toward live output).
     pub fn scroll_display(&self, delta_lines: i32) {
@@ -373,6 +449,7 @@ impl TerminalEngine {
                 cursor: None,
                 title: None,
                 display_offset: 0,
+                history_size: 0,
                 app_cursor_mode: false,
                 bracketed_paste_mode: false,
             };
@@ -380,7 +457,8 @@ impl TerminalEngine {
 
         let cols = inner.cols;
         let rows = inner.rows;
-        let history_size = inner.term.grid().history_size() as i64;
+        let history_size_usize = inner.term.grid().history_size();
+        let history_size = history_size_usize as i64;
         let content = inner.term.renderable_content();
         let display_offset = content.display_offset;
         let mode = content.mode;
@@ -494,6 +572,7 @@ impl TerminalEngine {
             cursor,
             title,
             display_offset,
+            history_size: history_size_usize,
             app_cursor_mode,
             bracketed_paste_mode,
         }
