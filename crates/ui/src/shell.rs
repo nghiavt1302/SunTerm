@@ -331,39 +331,56 @@ impl AppShell {
             }
         });
 
-        // Silent background update check 2.5s after launch if enabled.
-        let auto_check_updates = terminal_prefs.auto_check_updates;
+        // Silent background update check: 2.5s after launch, then every 30 minutes if enabled.
         let tokio_rt_for_update = tokio_rt.clone();
         let update_check_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            if !auto_check_updates {
-                return;
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(2500))
-                .await;
-            let should_run = this
-                .update(cx, |shell, _| {
+            let mut wait_duration = Duration::from_millis(2500);
+            loop {
+                cx.background_executor().timer(wait_duration).await;
+                wait_duration = Duration::from_secs(30 * 60);
+
+                let should_run = match this.update(cx, |shell, _| {
                     shell.terminal_prefs.auto_check_updates
-                        && matches!(shell.update_status, UpdateUiState::Idle)
-                })
-                .unwrap_or(false);
-            if !should_run {
-                return;
-            }
-            let (tx, rx) = flume::bounded(1);
-            tokio_rt_for_update.spawn_blocking(move || {
-                let _ = tx.send(updater::check_latest_release_blocking());
-            });
-            if let Ok(Ok(UpdateCheckResult::UpdateAvailable(info))) = rx.recv_async().await {
-                let _ = this.update(cx, |shell, cx| {
-                    if matches!(shell.update_status, UpdateUiState::Idle)
-                        && shell.terminal_prefs.skipped_update_version.as_deref()
-                            != Some(info.version.as_str())
-                    {
-                        shell.update_status = UpdateUiState::Available(info);
-                        cx.notify();
-                    }
+                        && matches!(
+                            shell.update_status,
+                            UpdateUiState::Idle | UpdateUiState::UpToDate | UpdateUiState::Error(_)
+                        )
+                }) {
+                    Ok(flag) => flag,
+                    Err(_) => break,
+                };
+                if !should_run {
+                    continue;
+                }
+
+                let (tx, rx) = flume::bounded(1);
+                tokio_rt_for_update.spawn_blocking(move || {
+                    let _ = tx.send(updater::check_latest_release_blocking());
                 });
+                if let Ok(Ok(UpdateCheckResult::UpdateAvailable(info))) = rx.recv_async().await {
+                    let updated = this.update(cx, |shell, cx| {
+                        if matches!(
+                            shell.update_status,
+                            UpdateUiState::Idle | UpdateUiState::UpToDate | UpdateUiState::Error(_)
+                        ) && shell.terminal_prefs.skipped_update_version.as_deref()
+                            != Some(info.version.as_str())
+                        {
+                            let ver = info.version.clone();
+                            shell.update_status = UpdateUiState::Available(info);
+                            shell.show_toast(
+                                format!(
+                                    "SunTerm v{ver} is available. Click ⬆ v{ver} in the titlebar to update."
+                                ),
+                                false,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
             }
         });
 
@@ -1792,6 +1809,56 @@ impl AppShell {
         }
     }
 
+    pub(crate) fn toggle_tab_sftp(&mut self, tab_id: usize, cx: &mut Context<Self>) {
+        let (needs_create, ssh_host) = match self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            Some(tab) => match &mut tab.content {
+                TabContent::Terminal(tt) => {
+                    if tt.show_sftp {
+                        tt.show_sftp = false;
+                        cx.notify();
+                        return;
+                    }
+                    (tt.sftp_view.is_none(), tt.ssh_host.clone())
+                }
+                _ => return,
+            },
+            None => return,
+        };
+
+        let created_view = if needs_create {
+            let vault = self.vault.clone();
+            let handle = self.tokio_rt.handle().clone();
+            let verifier = self.host_key_verifier.clone();
+            let ssh_pool = self.ssh_pool.clone();
+            let theme = self.theme.clone();
+            let local_editor = self.local_editor.clone();
+            Some(cx.new(move |cx| {
+                SftpTabView::new(
+                    vault,
+                    handle,
+                    verifier,
+                    ssh_pool,
+                    theme,
+                    local_editor,
+                    ssh_host,
+                    cx,
+                )
+            }))
+        } else {
+            None
+        };
+
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let TabContent::Terminal(tt) = &mut tab.content {
+                if let Some(view) = created_view {
+                    tt.sftp_view = Some(view);
+                }
+                tt.show_sftp = true;
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn reconnect_ssh_tab(&mut self, tab_id: usize, cx: &mut Context<Self>) {
         let host = self.tabs.iter().find_map(|t| {
             if t.id == tab_id {
@@ -2567,6 +2634,7 @@ impl AppShell {
 
                 let terminal_toolbar = if let Some(host) = term_tab.ssh_host.as_ref() {
                     let show_monitor = term_tab.show_monitor;
+                    let show_sftp = term_tab.show_sftp;
                     let summary = if show_monitor {
                         term_tab
                             .host_monitor
@@ -2632,6 +2700,35 @@ impl AppShell {
                                 .flex_shrink_0()
                                 .gap(px(6.0))
                                 .child(snippets_btn)
+                                .child(
+                                    div()
+                                        .id(("ssh-sftp-toggle", tab_id))
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(if show_sftp {
+                                            palette.accent_soft
+                                        } else {
+                                            palette.bg
+                                        })
+                                        .border_1()
+                                        .border_color(if show_sftp {
+                                            palette.accent
+                                        } else {
+                                            palette.border
+                                        })
+                                        .text_color(if show_sftp {
+                                            palette.accent
+                                        } else {
+                                            palette.text
+                                        })
+                                        .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_tab_sftp(tab_id, cx);
+                                        }))
+                                        .child("SFTP"),
+                                )
                                 .child(
                                     div()
                                         .id(("ssh-monitor-toggle", tab_id))
@@ -2705,6 +2802,12 @@ impl AppShell {
                         .child(snippets_btn)
                 };
 
+                let sftp_panel = if term_tab.show_sftp {
+                    term_tab.sftp_view.clone()
+                } else {
+                    None
+                };
+
                 container.child(
                     div()
                         .flex()
@@ -2713,27 +2816,50 @@ impl AppShell {
                         .size_full()
                         .overflow_hidden()
                         .child(terminal_toolbar)
-                        .when(broadcast, |el| {
-                            el.capture_key_down(cx.listener(
-                                move |this, event: &KeyDownEvent, _window, cx| {
-                                    if let Some(bytes) =
-                                        keystroke_to_bytes(&event.keystroke, false)
-                                    {
-                                        if let Some(tab) =
-                                            this.tabs.iter().find(|t| t.id == tab_id)
-                                        {
-                                            if let TabContent::Terminal(tt) = &tab.content {
-                                                if tt.broadcast_input {
-                                                    tt.send_to_targets(bytes, cx);
-                                                    cx.stop_propagation();
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h(px(120.0))
+                                .w_full()
+                                .overflow_hidden()
+                                .when(broadcast, |el| {
+                                    el.capture_key_down(cx.listener(
+                                        move |this, event: &KeyDownEvent, _window, cx| {
+                                            if let Some(bytes) =
+                                                keystroke_to_bytes(&event.keystroke, false)
+                                            {
+                                                if let Some(tab) =
+                                                    this.tabs.iter().find(|t| t.id == tab_id)
+                                                {
+                                                    if let TabContent::Terminal(tt) = &tab.content {
+                                                        if tt.broadcast_input {
+                                                            tt.send_to_targets(bytes, cx);
+                                                            cx.stop_propagation();
+                                                        }
+                                                    }
                                                 }
                                             }
-                                        }
-                                    }
-                                },
-                            ))
-                        })
-                        .child(tree_el),
+                                        },
+                                    ))
+                                })
+                                .child(tree_el),
+                        )
+                        .when_some(sftp_panel, |el, sftp_view| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h(px(220.0))
+                                    .w_full()
+                                    .border_t_2()
+                                    .border_color(palette.border)
+                                    .overflow_hidden()
+                                    .child(sftp_view),
+                            )
+                        }),
                 )
             }
             TabContent::Sftp(sftp_view) => container.child(sftp_view.clone()),

@@ -8,6 +8,7 @@ use tc_core::{HighlightRule, Host, TerminalPrefs};
 use tc_ssh::HostMonitor;
 use tc_terminal::{TerminalColorScheme, TerminalView};
 
+use crate::sftp_view::SftpTabView;
 use crate::theme::ThemePalette;
 
 /// Unique identifier for a pane inside a [`TerminalTab`].
@@ -113,6 +114,8 @@ pub struct TerminalTab {
     pub ssh_host: Option<Host>,
     pub host_monitor: Option<HostMonitor>,
     pub show_monitor: bool,
+    pub sftp_view: Option<Entity<SftpTabView>>,
+    pub show_sftp: bool,
 }
 
 impl TerminalTab {
@@ -131,6 +134,8 @@ impl TerminalTab {
             ssh_host: None,
             host_monitor: None,
             show_monitor: false,
+            sftp_view: None,
+            show_sftp: false,
         }
     }
 

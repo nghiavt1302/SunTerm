@@ -168,6 +168,7 @@ struct SftpPaneState {
     loading: bool,
     error: Option<String>,
     show_source_picker: bool,
+    show_hidden: bool,
 }
 
 impl SftpPaneState {
@@ -196,6 +197,7 @@ impl SftpPaneState {
             loading: false,
             error: None,
             show_source_picker: false,
+            show_hidden: false,
         }
     }
 
@@ -1126,6 +1128,7 @@ impl SftpTabView {
             return;
         };
         let current = self.pane(modal.side).current_path.clone();
+        let is_dotfile = name.starts_with('.');
         let target_path = join_remote_path(&current, name);
 
         self.create_input.update(cx, |inp, cx| inp.clear(cx));
@@ -1149,6 +1152,9 @@ impl SftpTabView {
             if let Ok(result) = rx.recv_async().await {
                 let _ = this.update(cx, |view, cx| match result {
                     Ok(()) => {
+                        if is_dotfile {
+                            view.pane_mut(side).show_hidden = true;
+                        }
                         view.pane_mut(side).selected_path = Some(target_path);
                         view.refresh_pane(side, cx);
                     }
@@ -1535,6 +1541,43 @@ impl SftpTabView {
                                         .child(if is_sudo { "Sudo ON" } else { "Sudo" }),
                                 )
                             })
+                            .child({
+                                let show_hidden = pane.show_hidden;
+                                div()
+                                    .id(("sftp-hidden-toggle", side_key))
+                                    .px(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(if show_hidden {
+                                        palette.accent_soft
+                                    } else {
+                                        palette.bg
+                                    })
+                                    .border_1()
+                                    .border_color(if show_hidden {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    })
+                                    .text_xs()
+                                    .text_color(if show_hidden {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let p = this.pane_mut(side);
+                                        p.show_hidden = !p.show_hidden;
+                                        cx.notify();
+                                    }))
+                                    .child(if show_hidden {
+                                        "☑ Hidden"
+                                    } else {
+                                        "☐ Hidden"
+                                    })
+                            })
                             .child(
                                 div()
                                     .id(("sftp-refresh", side_key))
@@ -1786,16 +1829,26 @@ impl SftpTabView {
                                 .child("Loading directory..."),
                         )
                     })
-                    .when(!pane.loading && pane.entries.is_empty(), |el| {
+                    .when(!pane.loading && pane.entries.iter().all(|e| !is_entry_visible(&e.name, pane.show_hidden)), |el| {
+                        let msg = if pane.entries.is_empty() {
+                            "Directory is empty. Drag files here to upload."
+                        } else {
+                            "Only hidden items in this folder. Enable 'Hidden' to view."
+                        };
                         el.child(
                             div()
                                 .p(px(12.0))
                                 .text_xs()
                                 .text_color(palette.text_muted)
-                                .child("Directory is empty. Drag files here to upload."),
+                                .child(msg),
                         )
                     })
-                    .children(pane.entries.iter().enumerate().map(|(idx, entry)| {
+                    .children(
+                        pane.entries
+                            .iter()
+                            .filter(|e| is_entry_visible(&e.name, pane.show_hidden))
+                            .enumerate()
+                            .map(|(idx, entry)| {
                         let is_selected = pane.selected_path.as_deref() == Some(entry.path.as_str());
                         let entry_path = entry.path.clone();
                         let entry_for_ctx = entry.clone();
@@ -3336,6 +3389,10 @@ fn parent_path(path: &str) -> String {
     }
 }
 
+fn is_entry_visible(name: &str, show_hidden: bool) -> bool {
+    show_hidden || !name.starts_with('.')
+}
+
 fn validate_new_entry_name(raw: &str) -> Result<&str, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3429,5 +3486,15 @@ mod tests {
         assert!(validate_new_entry_name("..").is_err());
         assert!(validate_new_entry_name("dir/file.txt").is_err());
         assert!(validate_new_entry_name("dir\\file.txt").is_err());
+    }
+
+    #[test]
+    fn is_entry_visible_respects_show_hidden() {
+        assert!(is_entry_visible("notes.txt", false));
+        assert!(is_entry_visible("notes.txt", true));
+        assert!(!is_entry_visible(".env", false));
+        assert!(!is_entry_visible(".git", false));
+        assert!(is_entry_visible(".env", true));
+        assert!(is_entry_visible(".git", true));
     }
 }
