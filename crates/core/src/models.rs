@@ -101,6 +101,57 @@ pub struct SshKeyMeta {
     pub updated_at: i64,
 }
 
+/// Optional environment tag/color for distinguishing hosts (e.g. PROD vs DEV).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HostEnvironment {
+    #[default]
+    None,
+    Production,
+    Staging,
+    Development,
+    Testing,
+}
+
+impl HostEnvironment {
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::Production,
+        Self::Staging,
+        Self::Development,
+        Self::Testing,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Production => "Production",
+            Self::Staging => "Staging",
+            Self::Development => "Development",
+            Self::Testing => "Testing",
+        }
+    }
+
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Production => Some("PROD"),
+            Self::Staging => Some("STAGING"),
+            Self::Development => Some("DEV"),
+            Self::Testing => Some("TEST"),
+        }
+    }
+
+    pub fn color_hex(self) -> Option<u32> {
+        match self {
+            Self::None => None,
+            Self::Production => Some(0xe06c75),
+            Self::Staging => Some(0xf59e0b),
+            Self::Development => Some(0x10b981),
+            Self::Testing => Some(0x5b8cff),
+        }
+    }
+}
+
 /// Protocol-specific extra configuration stored as JSON in the vault.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostExtraConfig {
@@ -124,6 +175,8 @@ pub struct HostExtraConfig {
     pub login_scripts: Vec<LoginScriptStep>,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub environment: HostEnvironment,
 }
 
 /// Saved host entry in the vault (metadata only; secrets live encrypted in vault storage).
@@ -440,6 +493,8 @@ pub struct TerminalPrefs {
     pub highlight_enabled: bool,
     #[serde(default = "default_true")]
     pub confirm_multiline_paste: bool,
+    #[serde(default = "default_true")]
+    pub confirm_close_active_ssh: bool,
     #[serde(default = "default_font_size_x10")]
     pub font_size_x10: u16,
     #[serde(default)]
@@ -472,6 +527,7 @@ impl Default for TerminalPrefs {
             cmd_click_url: true,
             highlight_enabled: true,
             confirm_multiline_paste: true,
+            confirm_close_active_ssh: true,
             font_size_x10: default_font_size_x10(),
             local_editor: LocalEditor::SystemDefault,
             accent_color: AccentColor::default(),

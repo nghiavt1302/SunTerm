@@ -5,11 +5,11 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    canvas, div, prelude::FluentBuilder, px,
+    canvas, div, prelude::FluentBuilder, px, rgb,
 };
 
 use crate::actions::{Copy, Cut, Paste, Redo, SelectAll, Undo};
-use crate::theme::SharedTheme;
+use crate::theme::{SharedTheme, ThemePalette};
 
 type EditorCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
@@ -19,6 +19,471 @@ const CODE_PAD_LEFT: f32 = 10.0;
 const LINE_HEIGHT: f32 = 19.0;
 const CHAR_WIDTH: f32 = 7.5;
 const FONT_SIZE: f32 = 12.5;
+
+/// Lightweight syntax highlighting language mode for `CodeEditor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorLanguage {
+    #[default]
+    Plain,
+    Json,
+    Yaml,
+    Toml,
+    Env,
+    Shell,
+    Conf,
+    Rust,
+    Python,
+    JavaScript,
+}
+
+impl EditorLanguage {
+    pub fn from_filename(name: &str) -> Self {
+        let basename = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let lower = basename.to_ascii_lowercase();
+        if lower == ".env" || lower.starts_with(".env.") {
+            return Self::Env;
+        }
+        match lower.rsplit_once('.') {
+            Some((_, "json" | "jsonc")) => Self::Json,
+            Some((_, "yml" | "yaml")) => Self::Yaml,
+            Some((_, "toml")) => Self::Toml,
+            Some((_, "env")) => Self::Env,
+            Some((_, "sh" | "bash" | "zsh")) => Self::Shell,
+            Some((_, "conf" | "ini" | "cfg" | "properties")) => Self::Conf,
+            Some((_, "rs")) => Self::Rust,
+            Some((_, "py")) => Self::Python,
+            Some((_, "js" | "ts" | "mjs" | "cjs" | "jsx" | "tsx")) => Self::JavaScript,
+            _ => Self::Plain,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "Plain",
+            Self::Json => "JSON",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+            Self::Env => "ENV",
+            Self::Shell => "Shell",
+            Self::Conf => "Config",
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+            Self::JavaScript => "JS/TS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenKind {
+    Normal,
+    Comment,
+    StringLit,
+    Key,
+    NumberBool,
+    Keyword,
+}
+
+fn push_token(
+    out: &mut Vec<(usize, usize, TokenKind)>,
+    start: usize,
+    end: usize,
+    kind: TokenKind,
+) {
+    if start >= end {
+        return;
+    }
+    if let Some(last) = out.last_mut() {
+        if last.2 == kind && last.1 == start {
+            last.1 = end;
+            return;
+        }
+    }
+    out.push((start, end, kind));
+}
+
+fn is_keyword(word: &str, lang: EditorLanguage) -> bool {
+    match lang {
+        EditorLanguage::Rust => matches!(
+            word,
+            "fn" | "let"
+                | "mut"
+                | "pub"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "use"
+                | "mod"
+                | "crate"
+                | "self"
+                | "Self"
+                | "super"
+                | "if"
+                | "else"
+                | "match"
+                | "for"
+                | "while"
+                | "loop"
+                | "in"
+                | "return"
+                | "break"
+                | "continue"
+                | "async"
+                | "await"
+                | "const"
+                | "static"
+                | "type"
+                | "where"
+                | "as"
+                | "ref"
+                | "move"
+                | "unsafe"
+                | "extern"
+                | "dyn"
+        ),
+        EditorLanguage::Python => matches!(
+            word,
+            "def" | "class"
+                | "import"
+                | "from"
+                | "as"
+                | "if"
+                | "elif"
+                | "else"
+                | "for"
+                | "while"
+                | "in"
+                | "return"
+                | "yield"
+                | "break"
+                | "continue"
+                | "pass"
+                | "try"
+                | "except"
+                | "finally"
+                | "raise"
+                | "with"
+                | "lambda"
+                | "and"
+                | "or"
+                | "not"
+                | "is"
+                | "async"
+                | "await"
+                | "global"
+                | "nonlocal"
+                | "del"
+                | "assert"
+        ),
+        EditorLanguage::JavaScript => matches!(
+            word,
+            "function" | "const"
+                | "let"
+                | "var"
+                | "return"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "do"
+                | "switch"
+                | "case"
+                | "default"
+                | "break"
+                | "continue"
+                | "try"
+                | "catch"
+                | "finally"
+                | "throw"
+                | "new"
+                | "class"
+                | "extends"
+                | "import"
+                | "export"
+                | "from"
+                | "as"
+                | "async"
+                | "await"
+                | "typeof"
+                | "instanceof"
+                | "in"
+                | "of"
+                | "this"
+                | "super"
+                | "interface"
+                | "type"
+                | "enum"
+                | "implements"
+                | "readonly"
+        ),
+        EditorLanguage::Shell => matches!(
+            word,
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "for"
+                | "in"
+                | "do"
+                | "done"
+                | "while"
+                | "until"
+                | "case"
+                | "esac"
+                | "function"
+                | "return"
+                | "exit"
+                | "export"
+                | "local"
+                | "readonly"
+                | "unset"
+                | "set"
+                | "source"
+                | "echo"
+                | "cd"
+        ),
+        _ => false,
+    }
+}
+
+fn is_bool_or_null(word: &str) -> bool {
+    matches!(word, "true" | "false" | "null" | "None" | "True" | "False")
+}
+
+fn followed_by_colon(bytes: &[u8], mut idx: usize, require_ws_or_eol: bool) -> bool {
+    while idx < bytes.len() && (bytes[idx] == b' ' || bytes[idx] == b'\t') {
+        idx += 1;
+    }
+    if idx < bytes.len() && bytes[idx] == b':' {
+        if !require_ws_or_eol {
+            return true;
+        }
+        let next = idx + 1;
+        next == bytes.len() || bytes[next] == b' ' || bytes[next] == b'\t'
+    } else {
+        false
+    }
+}
+
+fn followed_by_single_equals(bytes: &[u8], mut idx: usize) -> bool {
+    while idx < bytes.len() && (bytes[idx] == b' ' || bytes[idx] == b'\t') {
+        idx += 1;
+    }
+    idx < bytes.len() && bytes[idx] == b'=' && bytes.get(idx + 1) != Some(&b'=')
+}
+
+fn scan_quoted_string(line: &str, start: usize, quote: u8) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                if let Some(ch) = line[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+            }
+            continue;
+        }
+        if b == quote {
+            return Some(i + 1);
+        }
+        if b < 0x80 {
+            i += 1;
+        } else if let Some(ch) = line[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn scan_number(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    if i < bytes.len() && bytes[i] == b'-' {
+        i += 1;
+    }
+    if i + 1 < bytes.len() && bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+        i += 2;
+        while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+            i += 1;
+        }
+        return i;
+    }
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut exp_i = i + 1;
+        if exp_i < bytes.len() && (bytes[exp_i] == b'+' || bytes[exp_i] == b'-') {
+            exp_i += 1;
+        }
+        if exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
+            i = exp_i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+        }
+    }
+    i
+}
+
+/// Pure UTF-8-safe single-line tokenizer.
+/// Returns contiguous, non-overlapping `(start, end, kind)` byte spans covering `0..line.len()`.
+pub(crate) fn tokenize_line(line: &str, lang: EditorLanguage) -> Vec<(usize, usize, TokenKind)> {
+    if line.is_empty() {
+        return Vec::new();
+    }
+    if lang == EditorLanguage::Plain {
+        return vec![(0, line.len(), TokenKind::Normal)];
+    }
+
+    let hash_comments = matches!(
+        lang,
+        EditorLanguage::Yaml
+            | EditorLanguage::Toml
+            | EditorLanguage::Env
+            | EditorLanguage::Shell
+            | EditorLanguage::Conf
+            | EditorLanguage::Python
+    );
+    let slash_comments = matches!(
+        lang,
+        EditorLanguage::Json | EditorLanguage::Rust | EditorLanguage::JavaScript
+    );
+    let colon_keys = matches!(lang, EditorLanguage::Json | EditorLanguage::Yaml);
+    let equals_keys = matches!(
+        lang,
+        EditorLanguage::Toml | EditorLanguage::Env | EditorLanguage::Conf | EditorLanguage::Shell
+    );
+
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+
+        // Comments outside quotes
+        if hash_comments && b == b'#' {
+            push_token(&mut out, i, len, TokenKind::Comment);
+            break;
+        }
+        if slash_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            push_token(&mut out, i, len, TokenKind::Comment);
+            break;
+        }
+
+        // Quoted strings (and quoted keys in JSON / YAML / TOML)
+        if b == b'"' || b == b'\'' {
+            if b == b'\'' && lang == EditorLanguage::Rust {
+                // Only treat single-quoted literals as strings in Rust when closed on this line
+                // so lifetimes like `'a` or `'static` are not highlighted to EOL.
+                if let Some(end) = scan_quoted_string(line, i, b'\'') {
+                    push_token(&mut out, i, end, TokenKind::StringLit);
+                    i = end;
+                    continue;
+                }
+                push_token(&mut out, i, i + 1, TokenKind::Normal);
+                i += 1;
+                continue;
+            }
+            let end = scan_quoted_string(line, i, b).unwrap_or(len);
+            let is_quoted_key = (colon_keys && followed_by_colon(bytes, end, lang == EditorLanguage::Yaml))
+                || (lang == EditorLanguage::Toml && followed_by_single_equals(bytes, end));
+            let kind = if is_quoted_key {
+                TokenKind::Key
+            } else {
+                TokenKind::StringLit
+            };
+            push_token(&mut out, i, end, kind);
+            i = end;
+            continue;
+        }
+
+        // Numbers (including negative numbers after non-ident/non-digit characters)
+        let is_neg_number = b == b'-'
+            && i + 1 < len
+            && bytes[i + 1].is_ascii_digit()
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b')'
+                    || bytes[i - 1] == b']'));
+        if b.is_ascii_digit() || is_neg_number {
+            let end = scan_number(bytes, i);
+            push_token(&mut out, i, end, TokenKind::NumberBool);
+            i = end;
+            continue;
+        }
+
+        // Identifiers, keys, booleans/null, keywords
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let allow_hyphen = matches!(
+                lang,
+                EditorLanguage::Yaml | EditorLanguage::Toml | EditorLanguage::Conf
+            );
+            let mut end = i + 1;
+            while end < len
+                && (bytes[end].is_ascii_alphanumeric()
+                    || bytes[end] == b'_'
+                    || (allow_hyphen && (bytes[end] == b'-' || bytes[end] == b'.')))
+            {
+                end += 1;
+            }
+            let word = &line[i..end];
+            let kind = if (lang == EditorLanguage::Yaml && followed_by_colon(bytes, end, true))
+                || (equals_keys && followed_by_single_equals(bytes, end))
+            {
+                TokenKind::Key
+            } else if is_bool_or_null(word) {
+                TokenKind::NumberBool
+            } else if is_keyword(word, lang) {
+                TokenKind::Keyword
+            } else {
+                TokenKind::Normal
+            };
+            push_token(&mut out, i, end, kind);
+            i = end;
+            continue;
+        }
+
+        // Any other single character (UTF-8 safe)
+        let ch_len = if b < 0x80 {
+            1
+        } else {
+            line[i..].chars().next().map(char::len_utf8).unwrap_or(1)
+        };
+        push_token(&mut out, i, i + ch_len, TokenKind::Normal);
+        i += ch_len;
+    }
+
+    out
+}
+
+fn token_color(kind: TokenKind, is_dark: bool, palette: &ThemePalette) -> Hsla {
+    match (kind, is_dark) {
+        (TokenKind::Normal, _) => palette.text,
+        (TokenKind::Comment, _) => palette.text_muted,
+        (TokenKind::StringLit, true) => rgb(0x98c379).into(),
+        (TokenKind::StringLit, false) => rgb(0x2e7d32).into(),
+        (TokenKind::Key, true) => rgb(0x61afef).into(),
+        (TokenKind::Key, false) => rgb(0x1d4ed8).into(),
+        (TokenKind::NumberBool, true) => rgb(0xd19a66).into(),
+        (TokenKind::NumberBool, false) => rgb(0xb45309).into(),
+        (TokenKind::Keyword, true) => rgb(0xc678dd).into(),
+        (TokenKind::Keyword, false) => rgb(0x7c3aed).into(),
+    }
+}
 
 /// Pure UTF-8-safe multiline text buffer with cursor, selection anchor, and undo history.
 /// Kept independent of GPUI `Window` so all text/cursor logic is unit-testable.
@@ -472,6 +937,7 @@ struct EditorLayoutState {
 pub struct CodeEditor {
     focus_handle: FocusHandle,
     theme: SharedTheme,
+    language: EditorLanguage,
     buffer: EditorBuffer,
     dragging: bool,
     layout_state: Rc<RefCell<EditorLayoutState>>,
@@ -489,6 +955,7 @@ impl CodeEditor {
         Self {
             focus_handle: cx.focus_handle(),
             theme,
+            language: EditorLanguage::Plain,
             buffer: EditorBuffer::new(initial_text),
             dragging: false,
             layout_state: Rc::new(RefCell::new(EditorLayoutState::default())),
@@ -519,6 +986,15 @@ impl CodeEditor {
 
     pub fn text(&self) -> &str {
         self.buffer.text()
+    }
+
+    pub fn language(&self) -> EditorLanguage {
+        self.language
+    }
+
+    pub fn set_language(&mut self, language: EditorLanguage, cx: &mut Context<Self>) {
+        self.language = language;
+        cx.notify();
     }
 
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
@@ -1030,6 +1506,8 @@ fn render_caret(color: Hsla) -> gpui::Div {
 impl Render for CodeEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.theme.palette();
+        let is_dark = self.theme.mode().is_dark();
+        let language = self.language;
         let focused = self.focus_handle.is_focused(window);
         let text = self.buffer.text();
         let cursor = self.buffer.cursor();
@@ -1072,8 +1550,16 @@ impl Render for CodeEditor {
                 None
             };
 
+            let tokens = tokenize_line(line_str, language);
+
             // Collect sorted unique split points within `0..=line_str.len()`
-            let mut cuts = vec![0usize, line_str.len()];
+            let mut cuts = Vec::with_capacity(tokens.len() * 2 + 5);
+            cuts.push(0usize);
+            cuts.push(line_str.len());
+            for &(ts, te, _) in &tokens {
+                cuts.push(ts);
+                cuts.push(te);
+            }
             if let Some((ls, le, _)) = line_sel {
                 cuts.push(ls);
                 cuts.push(le);
@@ -1101,10 +1587,19 @@ impl Render for CodeEditor {
                 code_line = code_line.child(render_caret(palette.accent));
             }
 
+            let mut token_idx = 0usize;
             for pair in cuts.windows(2) {
                 let seg_start = pair[0];
                 let seg_end = pair[1];
                 if seg_start < seg_end {
+                    while token_idx < tokens.len() && tokens[token_idx].1 <= seg_start {
+                        token_idx += 1;
+                    }
+                    let kind = tokens
+                        .get(token_idx)
+                        .map(|t| t.2)
+                        .unwrap_or(TokenKind::Normal);
+                    let color = token_color(kind, is_dark, &palette);
                     let slice = &line_str[seg_start..seg_end];
                     let is_selected = line_sel
                         .map(|(ls, le, _)| seg_start >= ls && seg_end <= le)
@@ -1117,10 +1612,13 @@ impl Render for CodeEditor {
                                 .flex()
                                 .items_center()
                                 .bg(palette.accent_soft)
+                                .text_color(color)
                                 .child(seg_text),
                         );
-                    } else {
+                    } else if kind == TokenKind::Normal {
                         code_line = code_line.child(seg_text);
+                    } else {
+                        code_line = code_line.child(div().text_color(color).child(seg_text));
                     }
                 }
                 if cursor_local == Some(seg_end) && seg_end > 0 {
@@ -1541,5 +2039,132 @@ mod tests {
         assert_eq!(utf8_matches.len(), 2);
         assert_eq!(&utf8_text[utf8_matches[0].0..utf8_matches[0].1], "Café");
         assert_eq!(&utf8_text[utf8_matches[1].0..utf8_matches[1].1], "CAFÉ");
+    }
+
+    #[test]
+    fn editor_language_from_filename_cases() {
+        assert_eq!(EditorLanguage::from_filename("config.json"), EditorLanguage::Json);
+        assert_eq!(EditorLanguage::from_filename("/etc/app/settings.JSONC"), EditorLanguage::Json);
+        assert_eq!(EditorLanguage::from_filename("docker-compose.yml"), EditorLanguage::Yaml);
+        assert_eq!(EditorLanguage::from_filename("values.yaml"), EditorLanguage::Yaml);
+        assert_eq!(EditorLanguage::from_filename("Cargo.toml"), EditorLanguage::Toml);
+        assert_eq!(EditorLanguage::from_filename(".env"), EditorLanguage::Env);
+        assert_eq!(EditorLanguage::from_filename(".env.production"), EditorLanguage::Env);
+        assert_eq!(EditorLanguage::from_filename("/srv/app/.env.local"), EditorLanguage::Env);
+        assert_eq!(EditorLanguage::from_filename("deploy.sh"), EditorLanguage::Shell);
+        assert_eq!(EditorLanguage::from_filename("init.bash"), EditorLanguage::Shell);
+        assert_eq!(EditorLanguage::from_filename(".zshrc.zsh"), EditorLanguage::Shell);
+        assert_eq!(EditorLanguage::from_filename("nginx.conf"), EditorLanguage::Conf);
+        assert_eq!(EditorLanguage::from_filename("php.ini"), EditorLanguage::Conf);
+        assert_eq!(EditorLanguage::from_filename("setup.cfg"), EditorLanguage::Conf);
+        assert_eq!(EditorLanguage::from_filename("app.properties"), EditorLanguage::Conf);
+        assert_eq!(EditorLanguage::from_filename("main.rs"), EditorLanguage::Rust);
+        assert_eq!(EditorLanguage::from_filename("script.py"), EditorLanguage::Python);
+        assert_eq!(EditorLanguage::from_filename("index.js"), EditorLanguage::JavaScript);
+        assert_eq!(EditorLanguage::from_filename("app.ts"), EditorLanguage::JavaScript);
+        assert_eq!(EditorLanguage::from_filename("mod.mjs"), EditorLanguage::JavaScript);
+        assert_eq!(EditorLanguage::from_filename("mod.cjs"), EditorLanguage::JavaScript);
+        assert_eq!(EditorLanguage::from_filename("view.jsx"), EditorLanguage::JavaScript);
+        assert_eq!(EditorLanguage::from_filename("view.tsx"), EditorLanguage::JavaScript);
+        assert_eq!(EditorLanguage::from_filename("README.md"), EditorLanguage::Plain);
+        assert_eq!(EditorLanguage::from_filename("Makefile"), EditorLanguage::Plain);
+
+        assert_eq!(EditorLanguage::Plain.label(), "Plain");
+        assert_eq!(EditorLanguage::Json.label(), "JSON");
+        assert_eq!(EditorLanguage::Yaml.label(), "YAML");
+        assert_eq!(EditorLanguage::Toml.label(), "TOML");
+        assert_eq!(EditorLanguage::Env.label(), "ENV");
+        assert_eq!(EditorLanguage::Shell.label(), "Shell");
+        assert_eq!(EditorLanguage::Conf.label(), "Config");
+        assert_eq!(EditorLanguage::Rust.label(), "Rust");
+        assert_eq!(EditorLanguage::Python.label(), "Python");
+        assert_eq!(EditorLanguage::JavaScript.label(), "JS/TS");
+    }
+
+    #[test]
+    fn tokenize_line_covers_full_line_utf8_and_highlights_tokens() {
+        let assert_full_coverage = |line: &str, lang: EditorLanguage| -> Vec<(usize, usize, TokenKind)> {
+            let tokens = tokenize_line(line, lang);
+            if line.is_empty() {
+                assert!(tokens.is_empty());
+                return tokens;
+            }
+            let mut pos = 0;
+            for &(s, e, _) in &tokens {
+                assert_eq!(s, pos, "gap or overlap in {lang:?} for {line:?}");
+                assert!(s < e, "empty span in {lang:?} for {line:?}");
+                assert!(line.is_char_boundary(s));
+                assert!(line.is_char_boundary(e));
+                pos = e;
+            }
+            assert_eq!(pos, line.len(), "incomplete coverage in {lang:?} for {line:?}");
+            tokens
+        };
+
+        // Empty & Plain
+        assert_full_coverage("", EditorLanguage::Rust);
+        assert_eq!(
+            assert_full_coverage("héllo 🚀 world", EditorLanguage::Plain),
+            vec![(0, "héllo 🚀 world".len(), TokenKind::Normal)]
+        );
+
+        // JSON: key, string with escaped quotes & UTF-8, number/bool, // comment
+        let json_line = r#"  "host": "café \"🚀\"", // count: 42 true"#;
+        let json_toks = assert_full_coverage(json_line, EditorLanguage::Json);
+        assert!(json_toks.iter().any(|&(s, e, k)| k == TokenKind::Key && &json_line[s..e] == r#""host""#));
+        assert!(json_toks.iter().any(|&(s, e, k)| k == TokenKind::StringLit && &json_line[s..e] == r#""café \"🚀\"""#));
+        assert!(json_toks.iter().any(|&(s, e, k)| k == TokenKind::Comment && json_line[s..e].starts_with("//")));
+
+        let json_vals = r#"  "port": 8080, "tls": true, "opt": null"#;
+        let json_val_toks = assert_full_coverage(json_vals, EditorLanguage::Json);
+        assert!(json_val_toks.iter().any(|&(s, e, k)| k == TokenKind::NumberBool && &json_vals[s..e] == "8080"));
+        assert!(json_val_toks.iter().any(|&(s, e, k)| k == TokenKind::NumberBool && &json_vals[s..e] == "true"));
+        assert!(json_val_toks.iter().any(|&(s, e, k)| k == TokenKind::NumberBool && &json_vals[s..e] == "null"));
+
+        // YAML: key, bool, # comment
+        let yaml_line = "  retry-count: 3 # tối đa 🚀";
+        let yaml_toks = assert_full_coverage(yaml_line, EditorLanguage::Yaml);
+        assert!(yaml_toks.iter().any(|&(s, e, k)| k == TokenKind::Key && &yaml_line[s..e] == "retry-count"));
+        assert!(yaml_toks.iter().any(|&(s, e, k)| k == TokenKind::NumberBool && &yaml_line[s..e] == "3"));
+        assert!(yaml_toks.iter().any(|&(s, e, k)| k == TokenKind::Comment && &yaml_line[s..e] == "# tối đa 🚀"));
+
+        // TOML & ENV: key before '=', string, # comment
+        let env_line = "DATABASE_URL=\"postgres://user:p#ss@host\" # prod";
+        let env_toks = assert_full_coverage(env_line, EditorLanguage::Env);
+        assert!(env_toks.iter().any(|&(s, e, k)| k == TokenKind::Key && &env_line[s..e] == "DATABASE_URL"));
+        assert!(env_toks.iter().any(|&(s, e, k)| k == TokenKind::StringLit && &env_line[s..e] == "\"postgres://user:p#ss@host\""));
+        assert!(env_toks.iter().any(|&(s, e, k)| k == TokenKind::Comment && &env_line[s..e] == "# prod"));
+
+        // Rust: keywords, lifetime not eating line, numbers, // comment
+        let rust_line = "pub fn connect<'a>(port: u16) -> bool { let ok = true; // 🚀";
+        let rust_toks = assert_full_coverage(rust_line, EditorLanguage::Rust);
+        assert!(rust_toks.iter().any(|&(s, e, k)| k == TokenKind::Keyword && &rust_line[s..e] == "pub"));
+        assert!(rust_toks.iter().any(|&(s, e, k)| k == TokenKind::Keyword && &rust_line[s..e] == "fn"));
+        assert!(rust_toks.iter().any(|&(s, e, k)| k == TokenKind::Keyword && &rust_line[s..e] == "let"));
+        assert!(rust_toks.iter().any(|&(s, e, k)| k == TokenKind::NumberBool && &rust_line[s..e] == "true"));
+        assert!(rust_toks.iter().any(|&(s, e, k)| k == TokenKind::Comment && &rust_line[s..e] == "// 🚀"));
+
+        // Python: keyword, None/True, string, # comment
+        let py_line = "def run(x=None): return True # ok";
+        let py_toks = assert_full_coverage(py_line, EditorLanguage::Python);
+        assert!(py_toks.iter().any(|&(s, e, k)| k == TokenKind::Keyword && &py_line[s..e] == "def"));
+        assert!(py_toks.iter().any(|&(s, e, k)| k == TokenKind::NumberBool && &py_line[s..e] == "None"));
+        assert!(py_toks.iter().any(|&(s, e, k)| k == TokenKind::Keyword && &py_line[s..e] == "return"));
+        assert!(py_toks.iter().any(|&(s, e, k)| k == TokenKind::NumberBool && &py_line[s..e] == "True"));
+        assert!(py_toks.iter().any(|&(s, e, k)| k == TokenKind::Comment && &py_line[s..e] == "# ok"));
+
+        // JavaScript & Shell
+        let js_line = "const ratio = -3.14; // pi";
+        let js_toks = assert_full_coverage(js_line, EditorLanguage::JavaScript);
+        assert!(js_toks.iter().any(|&(s, e, k)| k == TokenKind::Keyword && &js_line[s..e] == "const"));
+        assert!(js_toks.iter().any(|&(s, e, k)| k == TokenKind::NumberBool && &js_line[s..e] == "-3.14"));
+        assert!(js_toks.iter().any(|&(s, e, k)| k == TokenKind::Comment && &js_line[s..e] == "// pi"));
+
+        let sh_line = "export APP_ENV='staging' # shell";
+        let sh_toks = assert_full_coverage(sh_line, EditorLanguage::Shell);
+        assert!(sh_toks.iter().any(|&(s, e, k)| k == TokenKind::Keyword && &sh_line[s..e] == "export"));
+        assert!(sh_toks.iter().any(|&(s, e, k)| k == TokenKind::Key && &sh_line[s..e] == "APP_ENV"));
+        assert!(sh_toks.iter().any(|&(s, e, k)| k == TokenKind::StringLit && &sh_line[s..e] == "'staging'"));
+        assert!(sh_toks.iter().any(|&(s, e, k)| k == TokenKind::Comment && &sh_line[s..e] == "# shell"));
     }
 }

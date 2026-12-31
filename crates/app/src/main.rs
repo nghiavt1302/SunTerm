@@ -3,9 +3,10 @@ use gpui::{
     WindowBounds, WindowOptions, point, px, size,
 };
 use tc_ui::{
-    AppShell, CheckForUpdates, CloseTab, Copy, Cut, LockVault, NewSftpTab, NewTab, Paste, Quit,
-    Redo, SelectAll, SplitHorizontal, SplitVertical, ToggleBroadcast, ToggleQuickConnect,
-    ToggleSidebar, ToggleTheme, Undo,
+    AppShell, CheckForUpdates, CloseTab, Copy, Cut, LockVault, NewSftpTab, NewTab, NextTab, Paste,
+    PrevTab, Quit, Redo, SelectAll, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5,
+    SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitHorizontal, SplitVertical,
+    ToggleBroadcast, ToggleQuickConnect, ToggleSidebar, ToggleTheme, Undo,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -18,7 +19,9 @@ fn main() {
 
     gpui_platform::application().run(|cx: &mut App| {
         cx.on_action(|_: &Quit, cx: &mut App| {
-            cx.quit();
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
         });
 
         cx.bind_keys([
@@ -29,6 +32,17 @@ fn main() {
             KeyBinding::new("cmd-shift-d", SplitVertical, None),
             KeyBinding::new("cmd-k", ToggleQuickConnect, None),
             KeyBinding::new("cmd-shift-l", LockVault, None),
+            KeyBinding::new("cmd-1", SelectTab1, None),
+            KeyBinding::new("cmd-2", SelectTab2, None),
+            KeyBinding::new("cmd-3", SelectTab3, None),
+            KeyBinding::new("cmd-4", SelectTab4, None),
+            KeyBinding::new("cmd-5", SelectTab5, None),
+            KeyBinding::new("cmd-6", SelectTab6, None),
+            KeyBinding::new("cmd-7", SelectTab7, None),
+            KeyBinding::new("cmd-8", SelectTab8, None),
+            KeyBinding::new("cmd-9", SelectTab9, None),
+            KeyBinding::new("cmd-shift-[", PrevTab, None),
+            KeyBinding::new("cmd-shift-]", NextTab, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
 

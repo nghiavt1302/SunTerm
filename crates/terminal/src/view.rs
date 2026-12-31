@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, Rgba, ScrollEvent, ShapedLine,
-    SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled, TextAlign, TextRun,
-    UnderlineStyle, WeakEntity, Window, canvas, div, fill, point, prelude::FluentBuilder, px, rgb,
-    size,
+    App, Bounds, ClipboardItem, Context, Corners, FocusHandle, Focusable, Font, FontStyle,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Rgba, ScrollEvent,
+    ShapedLine, SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled, TextAlign,
+    TextRun, UnderlineStyle, WeakEntity, Window, canvas, div, fill, point, prelude::FluentBuilder,
+    px, rgb, size,
 };
 use tc_core::{
     HighlightRule, SessionBackend, SessionEvent, SessionId, SessionState, TerminalPrefs,
@@ -241,6 +241,14 @@ pub struct TerminalView {
     scheme: TerminalColorScheme,
     font_size: f32,
     on_font_size_change: Option<Rc<dyn Fn(f32, &mut Window, &mut App)>>,
+    last_cwd: Option<String>,
+    pending_cwd_notify: Option<String>,
+    on_cwd_change: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
+    on_reconnect_request: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    on_disconnect: Option<Rc<dyn Fn(&mut App)>>,
+    reconnect_status: Option<String>,
+    scrollbar_dragging: bool,
+    scrollbar_bounds: Arc<Mutex<Option<(f32, f32)>>>,
     prefs: TerminalPrefs,
     pending_paste: Option<String>,
     highlight_rules: Vec<CompiledHighlightRule>,
@@ -316,6 +324,7 @@ impl TerminalView {
                 redraw_flag_ui.store(false, Ordering::Release);
 
                 let update_ok = this.update(cx, |view, cx| {
+                    let prev_state = view.state.clone();
                     let mut saw_redraw = false;
                     for update in batch {
                         match update {
@@ -334,7 +343,23 @@ impl TerminalView {
                             }
                         }
                     }
+                    if prev_state != SessionState::Disconnected
+                        && view.state == SessionState::Disconnected
+                    {
+                        if let Some(cb) = view.on_disconnect.clone() {
+                            cx.defer(move |cx| {
+                                cb(cx);
+                            });
+                        }
+                    }
                     if saw_redraw {
+                        let current_cwd = view.engine.cwd();
+                        if current_cwd != view.last_cwd {
+                            view.last_cwd = current_cwd.clone();
+                            if let Some(cwd) = current_cwd {
+                                view.pending_cwd_notify = Some(cwd);
+                            }
+                        }
                         let new_history = view.engine.history_size();
                         let min_line = -(new_history as i32);
                         let delta = new_history.saturating_sub(view.last_history_size);
@@ -384,6 +409,14 @@ impl TerminalView {
             scheme,
             font_size: DEFAULT_FONT_SIZE,
             on_font_size_change: None,
+            last_cwd: None,
+            pending_cwd_notify: None,
+            on_cwd_change: None,
+            on_reconnect_request: None,
+            on_disconnect: None,
+            reconnect_status: None,
+            scrollbar_dragging: false,
+            scrollbar_bounds: Arc::new(Mutex::new(None)),
             prefs: TerminalPrefs::default(),
             pending_paste: None,
             highlight_rules: CompiledHighlightRule::compile_all(default_highlight_rules()),
@@ -449,6 +482,36 @@ impl TerminalView {
     ) -> Self {
         self.on_font_size_change = Some(Rc::new(cb));
         self
+    }
+
+    /// Register a deferred callback invoked when the shell reports a new working directory via OSC 7.
+    pub fn on_cwd_change(
+        mut self,
+        cb: impl Fn(String, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_cwd_change = Some(Rc::new(cb));
+        self
+    }
+
+    /// Register a deferred callback invoked when the user requests reconnection (any key or Reconnect button).
+    pub fn on_reconnect_request(
+        mut self,
+        cb: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_reconnect_request = Some(Rc::new(cb));
+        self
+    }
+
+    /// Register a deferred callback invoked once when the session transitions to `Disconnected`.
+    pub fn on_disconnect(mut self, cb: impl Fn(&mut App) + 'static) -> Self {
+        self.on_disconnect = Some(Rc::new(cb));
+        self
+    }
+
+    /// Update the status message displayed inside the disconnect banner.
+    pub fn set_reconnect_status(&mut self, msg: Option<String>, cx: &mut Context<Self>) {
+        self.reconnect_status = msg;
+        cx.notify();
     }
 
     /// Update keyword/regex highlight rules.
@@ -526,6 +589,25 @@ impl TerminalView {
     fn stop_autoscroll(&mut self) {
         self.autoscroll_delta.store(0, Ordering::Relaxed);
         self.autoscroll_task = None;
+    }
+
+    fn scroll_to_scrollbar_y(&mut self, pointer_y: Pixels, cx: &mut Context<Self>) {
+        let bounds = self.scrollbar_bounds.lock().ok().and_then(|b| *b);
+        let Some((top_y, height)) = bounds else {
+            return;
+        };
+        if height <= 1.0 {
+            return;
+        }
+        let history_size = self.engine.history_size();
+        if history_size == 0 {
+            return;
+        }
+        let rel_y = (f32::from(pointer_y) - top_y).clamp(0.0, height);
+        let ratio = rel_y / height;
+        let desired_offset = ((1.0 - ratio) * history_size as f32).round() as usize;
+        self.engine.set_display_offset(desired_offset);
+        cx.notify();
     }
 
     fn show_copied_toast(&mut self, cx: &mut Context<Self>) {
@@ -666,6 +748,11 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.scrollbar_dragging {
+            self.scroll_to_scrollbar_y(event.position.y, cx);
+            return;
+        }
+
         let (cell, line_text, origin_y, grid_bottom_y) = {
             let Ok(metrics) = self.grid_metrics.lock() else {
                 return;
@@ -801,6 +888,11 @@ impl TerminalView {
     ) {
         self.stop_autoscroll();
         self.last_drag_pos = None;
+
+        if self.scrollbar_dragging {
+            self.scrollbar_dragging = false;
+            cx.notify();
+        }
 
         if !self.selecting {
             return;
@@ -943,6 +1035,22 @@ impl TerminalView {
         // Cmd+V pastes from clipboard, respecting bracketed paste mode.
         if mods.platform && ks.key.eq_ignore_ascii_case("v") {
             self.paste_from_clipboard(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Reconnect-on-any-key when disconnected (preserving Cmd+* shortcuts, modals, and search).
+        if self.state == SessionState::Disconnected
+            && self.on_reconnect_request.is_some()
+            && !mods.platform
+            && self.pending_paste.is_none()
+            && !self.search_open
+        {
+            if let Some(cb) = self.on_reconnect_request.clone() {
+                window.defer(cx, move |window, cx| {
+                    cb(window, cx);
+                });
+            }
             cx.stop_propagation();
             return;
         }
@@ -1095,6 +1203,208 @@ impl TerminalView {
             .child(label)
     }
 
+    fn render_disconnect_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.scheme.palette();
+        let message = self
+            .reconnect_status
+            .as_deref()
+            .unwrap_or("Disconnected — press any key to reconnect")
+            .to_string();
+        let has_reconnect = self.on_reconnect_request.is_some();
+
+        div()
+            .id("terminal-disconnect-banner")
+            .absolute()
+            .bottom(px(12.0))
+            .left(px(14.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(palette.selection_bg)
+            .border_1()
+            .border_color(palette.ansi[1])
+            .text_xs()
+            .text_color(palette.fg)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded(px(999.0))
+                    .bg(palette.ansi[1]),
+            )
+            .child(message)
+            .when(has_reconnect, |el| {
+                el.child(
+                    div()
+                        .id("terminal-reconnect-btn")
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(palette.ansi[4])
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.bg)
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(cb) = this.on_reconnect_request.clone() {
+                                window.defer(cx, move |window, cx| {
+                                    cb(window, cx);
+                                });
+                            }
+                        }))
+                        .child("Reconnect"),
+                )
+            })
+    }
+
+    fn render_scrollbar(
+        &self,
+        history_size: usize,
+        rows: usize,
+        display_offset: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let palette = self.scheme.palette();
+        let scrollbar_bounds = self.scrollbar_bounds.clone();
+        let dragging = self.scrollbar_dragging;
+        let total_lines = (history_size + rows).max(1);
+
+        // Precompute deduplicated/capped (max 150) normalized vertical positions for search matches.
+        let marker_positions: Vec<f32> = if self.search_open && !self.search_matches.is_empty() {
+            const MAX_MARKERS: usize = 150;
+            let mut seen = [false; MAX_MARKERS];
+            let mut positions = Vec::with_capacity(self.search_matches.len().min(MAX_MARKERS));
+            for m in &self.search_matches {
+                let abs_line =
+                    (history_size as i64 + m.line as i64).clamp(0, total_lines as i64 - 1);
+                let norm = abs_line as f32 / total_lines as f32;
+                let bucket = ((norm * MAX_MARKERS as f32).floor() as usize).min(MAX_MARKERS - 1);
+                if !seen[bucket] {
+                    seen[bucket] = true;
+                    positions.push(norm);
+                }
+            }
+            positions
+        } else {
+            Vec::new()
+        };
+
+        let thumb_color: Hsla = Rgba {
+            a: if dragging { 0.65 } else { 0.34 },
+            ..palette.fg
+        }
+        .into();
+        let hover_track_bg: Hsla = Rgba {
+            a: 0.14,
+            ..palette.fg
+        }
+        .into();
+        let drag_track_bg: Hsla = Rgba {
+            a: 0.18,
+            ..palette.fg
+        }
+        .into();
+
+        let scrollbar_canvas = canvas(
+            move |bounds, _window, _cx| {
+                if let Ok(mut slot) = scrollbar_bounds.lock() {
+                    *slot = Some((f32::from(bounds.origin.y), f32::from(bounds.size.height)));
+                }
+                bounds
+            },
+            move |bounds, _state, window, _cx| {
+                let track_h = f32::from(bounds.size.height);
+                if track_h <= 1.0 || history_size == 0 {
+                    return;
+                }
+
+                // Draw search match markers first so thumb sits cleanly above them.
+                let marker_color: Hsla = rgb(0xf59e0b).into();
+                let marker_max_y = (track_h - 2.0).max(0.0);
+                for &norm in &marker_positions {
+                    let y = bounds.origin.y + px(norm * marker_max_y);
+                    let marker_bounds = Bounds::new(
+                        point(bounds.origin.x + px(1.0), y),
+                        size(px(8.0), px(2.0)),
+                    );
+                    window.paint_quad(fill(marker_bounds, marker_color));
+                }
+
+                let thumb_ratio = (rows as f32 / (rows + history_size) as f32).clamp(0.05, 1.0);
+                let thumb_h = (track_h * thumb_ratio).max(24.0).min(track_h);
+                let top_ratio = ((history_size.saturating_sub(display_offset)) as f32
+                    / history_size as f32)
+                    .clamp(0.0, 1.0);
+                let thumb_y = bounds.origin.y + px((track_h - thumb_h) * top_ratio);
+
+                let thumb_bounds = Bounds::new(
+                    point(bounds.origin.x + px(2.0), thumb_y),
+                    size(px(6.0), px(thumb_h)),
+                );
+                let mut quad = fill(thumb_bounds, thumb_color);
+                quad.corner_radii = Corners::all(px(3.0));
+                window.paint_quad(quad);
+            },
+        )
+        .size_full();
+
+        div()
+            .id("terminal-scrollbar-track")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(10.0))
+            .cursor_pointer()
+            .when(dragging, |el| el.bg(drag_track_bg))
+            .hover(move |s| s.bg(hover_track_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.scrollbar_dragging = true;
+                    this.scroll_to_scrollbar_y(event.position.y, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                if this.scrollbar_dragging {
+                    cx.stop_propagation();
+                    this.scroll_to_scrollbar_y(event.position.y, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                    if this.scrollbar_dragging {
+                        cx.stop_propagation();
+                        this.scrollbar_dragging = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
+                    if this.scrollbar_dragging {
+                        this.scrollbar_dragging = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(scrollbar_canvas)
+    }
+
     fn render_multiline_paste_modal(&self, text: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.scheme.palette();
         let (total_lines, preview, remaining) = multiline_paste_preview(text, 5);
@@ -1222,6 +1532,14 @@ impl Focusable for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(cwd) = self.pending_cwd_notify.take() {
+            if let Some(cb) = self.on_cwd_change.clone() {
+                window.defer(cx, move |window, cx| {
+                    cb(cwd, window, cx);
+                });
+            }
+        }
+
         let scheme = self.scheme;
         let palette = scheme.palette();
         let font_size = px(self.font_size);
@@ -1249,6 +1567,8 @@ impl Render for TerminalView {
         let hovered_url = self.hovered_url.clone();
         let grid_metrics = self.grid_metrics.clone();
         let display_offset = self.engine.display_offset();
+        let history_size = self.engine.history_size();
+        let (_, rows) = self.engine.dimensions();
         let pending_paste = self.pending_paste.clone();
 
         let term_canvas = canvas(
@@ -1296,9 +1616,15 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .child(term_canvas)
+            .when(history_size > 0, |el| {
+                el.child(self.render_scrollbar(history_size, rows, display_offset, cx))
+            })
             .when(self.search_open, |el| el.child(self.render_search_bar(cx)))
             .when(display_offset > 0, |el| {
                 el.child(self.render_jump_to_bottom_pill(display_offset, cx))
+            })
+            .when(self.state == SessionState::Disconnected, |el| {
+                el.child(self.render_disconnect_banner(cx))
             })
             .when(self.copied_notice, |el| {
                 el.child(self.render_copied_toast(display_offset > 0))

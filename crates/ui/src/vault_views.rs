@@ -449,6 +449,7 @@ impl AppShell {
         extra_config.keepalive_secs = extra_config.keepalive_secs.or(Some(30));
         extra_config.identity_file = identity_file;
         extra_config.login_scripts = self.host_login_scripts.clone();
+        extra_config.environment = self.host_environment;
 
         let host = Host {
             id: host_id,
@@ -1470,6 +1471,11 @@ impl AppShell {
         let is_ssh = host.protocol == Protocol::Ssh;
         let is_connected = is_ssh && self.ssh_pool.is_connected(host.id);
         let pinned = host.extra_config.pinned;
+        let env_badge = host
+            .extra_config
+            .environment
+            .badge()
+            .zip(host.extra_config.environment.color_hex());
         let (proto_fg, proto_bg) = protocol_colors(host.protocol, palette);
         let addr = Self::format_host_address(host);
 
@@ -1542,7 +1548,22 @@ impl AppShell {
                                             .text_xs()
                                             .text_color(proto_fg)
                                             .child(host.protocol.label()),
-                                    ),
+                                    )
+                                    .when_some(env_badge, |el, (badge, hex)| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .flex_shrink_0()
+                                                .bg(gpui::rgba((hex << 8) | 0x2a))
+                                                .border_1()
+                                                .border_color(gpui::rgba((hex << 8) | 0x66))
+                                                .text_xs()
+                                                .text_color(gpui::rgb(hex))
+                                                .child(badge),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -1744,6 +1765,11 @@ impl AppShell {
         let is_ssh = host.protocol == Protocol::Ssh;
         let is_connected = is_ssh && self.ssh_pool.is_connected(host.id);
         let pinned = host.extra_config.pinned;
+        let env_badge = host
+            .extra_config
+            .environment
+            .badge()
+            .zip(host.extra_config.environment.color_hex());
         let (proto_fg, proto_bg) = protocol_colors(host.protocol, palette);
         let addr = Self::format_host_address(host);
 
@@ -1798,6 +1824,21 @@ impl AppShell {
                             .text_color(proto_fg)
                             .child(host.protocol.label()),
                     )
+                    .when_some(env_badge, |el, (badge, hex)| {
+                        el.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .flex_shrink_0()
+                                .bg(gpui::rgba((hex << 8) | 0x2a))
+                                .border_1()
+                                .border_color(gpui::rgba((hex << 8) | 0x66))
+                                .text_xs()
+                                .text_color(gpui::rgb(hex))
+                                .child(badge),
+                        )
+                    })
                     .child(
                         div()
                             .text_sm()
@@ -3649,6 +3690,44 @@ impl AppShell {
                                     .child(format!(
                                         "Confirm before pasting multiple lines: {}",
                                         if prefs.confirm_multiline_paste {
+                                            "ON"
+                                        } else {
+                                            "OFF"
+                                        }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("pref-confirm-close-active-ssh")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(if prefs.confirm_close_active_ssh {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    })
+                                    .bg(if prefs.confirm_close_active_ssh {
+                                        palette.accent_soft
+                                    } else {
+                                        palette.bg
+                                    })
+                                    .text_xs()
+                                    .text_color(if prefs.confirm_close_active_ssh {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let mut p = this.terminal_prefs.clone();
+                                        p.confirm_close_active_ssh = !p.confirm_close_active_ssh;
+                                        this.apply_terminal_prefs(p, cx);
+                                    }))
+                                    .child(format!(
+                                        "Confirm before closing active SSH tab / quitting: {}",
+                                        if prefs.confirm_close_active_ssh {
                                             "ON"
                                         } else {
                                             "OFF"

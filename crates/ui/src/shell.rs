@@ -9,9 +9,9 @@ use gpui::{
     div, prelude::FluentBuilder, px,
 };
 use tc_core::{
-    AuthMethod, ForwardType, Group, HighlightRule, Host, HostViewMode, KnownHost, LocalEditor,
-    LoginScriptStep, PortForwardRule, Protocol, SessionBackend, SessionState, Snippet, SshKeyMeta,
-    TerminalPrefs, default_highlight_rules,
+    AuthMethod, ForwardType, Group, HighlightRule, Host, HostEnvironment, HostViewMode, KnownHost,
+    LocalEditor, LoginScriptStep, PortForwardRule, Protocol, SessionBackend, SessionState, Snippet,
+    SshKeyMeta, TerminalPrefs, default_highlight_rules,
 };
 use tc_protocols::{
     LocalPtyBackend, LocalPtyConfig, LoginScriptBackend, MoshBackend, MoshCliParams, SerialBackend,
@@ -27,8 +27,10 @@ use tracing::error;
 use uuid::Uuid;
 
 use crate::actions::{
-    CheckForUpdates, CloseTab, LockVault, NewSftpTab, NewTab, SplitHorizontal, SplitVertical,
-    ToggleBroadcast, ToggleQuickConnect, ToggleSidebar, ToggleTheme,
+    CheckForUpdates, CloseTab, LockVault, NewSftpTab, NewTab, NextTab, PrevTab, Quit, SelectTab1,
+    SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9,
+    SplitHorizontal, SplitVertical, ToggleBroadcast, ToggleQuickConnect, ToggleSidebar,
+    ToggleTheme,
 };
 use crate::drawers::{ActiveDrawer, ConfirmDeleteTarget, ToastNotice};
 use crate::quick_connect::{PaletteItem, build_palette_items};
@@ -129,6 +131,40 @@ impl TabItem {
     }
 }
 
+/// Drag payload for reordering top-level tabs.
+#[derive(Debug, Clone)]
+struct TabDrag {
+    tab_id: usize,
+}
+
+/// Floating ghost preview shown while dragging a tab.
+struct TabDragGhost {
+    title: SharedString,
+    palette: ThemePalette,
+}
+
+impl Render for TabDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(self.palette.tab_active)
+            .border_1()
+            .border_color(self.palette.accent)
+            .text_xs()
+            .text_color(self.palette.text)
+            .child(self.title.clone())
+    }
+}
+
+/// Target for the close-tab / quit-app confirmation modal when active SSH sessions exist.
+#[derive(Debug, Clone)]
+pub(crate) enum CloseConfirmTarget {
+    CloseTab(usize, String),
+    QuitApp(usize),
+}
+
 /// Active drag operation for resizing split panes or the SSH/SFTP divider.
 #[derive(Debug, Clone)]
 pub(crate) enum ShellResizeDrag {
@@ -212,6 +248,7 @@ pub struct AppShell {
     // Host Form drawer state
     pub(crate) host_protocol: Protocol,
     pub(crate) host_auth_method: AuthMethod,
+    pub(crate) host_environment: HostEnvironment,
     pub(crate) host_selected_key_id: Option<Uuid>,
     pub(crate) host_selected_jump_id: Option<Uuid>,
     pub(crate) host_selected_group_id: Option<Uuid>,
@@ -277,6 +314,12 @@ pub struct AppShell {
 
     // Active splitter drag state
     pub(crate) active_resize: Option<ShellResizeDrag>,
+
+    // Auto-reconnect tasks per SSH tab_id
+    pub(crate) reconnect_tasks: HashMap<usize, gpui::Task<()>>,
+
+    // Confirm close active SSH tab / quit app modal
+    pub(crate) close_confirm: Option<CloseConfirmTarget>,
 }
 
 impl AppShell {
@@ -926,6 +969,7 @@ impl AppShell {
             vault_error: None,
             host_protocol: Protocol::Ssh,
             host_auth_method: AuthMethod::Agent,
+            host_environment: HostEnvironment::None,
             host_selected_key_id: None,
             host_selected_jump_id: None,
             host_selected_group_id: None,
@@ -975,6 +1019,8 @@ impl AppShell {
             update_modal_open: false,
             _update_check_task: update_check_task,
             active_resize: None,
+            reconnect_tasks: HashMap::new(),
+            close_confirm: None,
         }
     }
 
@@ -1291,6 +1337,7 @@ impl AppShell {
         &self,
         title: SharedString,
         backend: Arc<dyn SessionBackend>,
+        ssh_tab_id: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
         let tokio_handle = self.tokio_rt.handle().clone();
@@ -1298,6 +1345,9 @@ impl AppShell {
         let prefs = self.terminal_prefs.clone();
         let rules = self.highlight_rules.clone();
         let shell_weak = cx.entity().downgrade();
+        let shell_cwd = cx.entity().downgrade();
+        let shell_reconnect = cx.entity().downgrade();
+        let shell_disconnect = cx.entity().downgrade();
         cx.new(|cx| {
             let mut view = TerminalView::new(title, backend, tokio_handle, scheme, cx)
                 .on_font_size_change(move |size, _, cx| {
@@ -1307,6 +1357,33 @@ impl AppShell {
                         shell.apply_terminal_prefs(p, cx);
                     });
                 });
+            if let Some(tab_id) = ssh_tab_id {
+                view = view
+                    .on_cwd_change(move |path, _, cx| {
+                        let _ = shell_cwd.update(cx, |shell, cx| {
+                            if let Some(tab) = shell.tabs.iter().find(|t| t.id == tab_id) {
+                                if let TabContent::Terminal(tt) = &tab.content {
+                                    if let Some(sftp_view) = &tt.sftp_view {
+                                        sftp_view.update(cx, |sftp, cx| {
+                                            sftp.sync_remote_cwd(path, cx);
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    })
+                    .on_reconnect_request(move |_, cx| {
+                        let _ = shell_reconnect.update(cx, |shell, cx| {
+                            shell.reconnect_tasks.remove(&tab_id);
+                            shell.reconnect_ssh_tab(tab_id, cx);
+                        });
+                    })
+                    .on_disconnect(move |cx| {
+                        let _ = shell_disconnect.update(cx, |shell, cx| {
+                            shell.schedule_auto_reconnect(tab_id, cx);
+                        });
+                    });
+            }
             view.set_prefs(prefs, cx);
             view.set_highlight_rules(rules, cx);
             view
@@ -1321,7 +1398,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let title: SharedString = title.into();
-        let term_view = self.create_terminal_view(title.clone(), backend, cx);
+        let term_view = self.create_terminal_view(title.clone(), backend, None, cx);
 
         if let Some(win) = window {
             let fh = term_view.read(cx).focus_handle(cx);
@@ -1351,11 +1428,11 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let title: SharedString = title.into();
-        let term_view = self.create_terminal_view(title.clone(), backend, cx);
-
-        let monitor = HostMonitor::start(conn, Duration::from_secs(3), self.tokio_rt.handle());
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        let term_view = self.create_terminal_view(title.clone(), backend, Some(id), cx);
+
+        let monitor = HostMonitor::start(conn, Duration::from_secs(3), self.tokio_rt.handle());
         let term_tab = TerminalTab::new(title.clone(), term_view).with_ssh(host, monitor);
         self.tabs.push(TabItem {
             id,
@@ -1666,7 +1743,130 @@ impl AppShell {
         cx.notify();
     }
 
+    pub(crate) fn select_tab_by_index(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.get(index) {
+            let tab_id = tab.id;
+            self.select_tab(tab_id, window, cx);
+        }
+    }
+
+    pub(crate) fn select_prev_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == self.active_tab_id)
+            .unwrap_or(0);
+        let prev = (idx + len - 1) % len;
+        let tab_id = self.tabs[prev].id;
+        self.select_tab(tab_id, window, cx);
+    }
+
+    pub(crate) fn select_next_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == self.active_tab_id)
+            .unwrap_or(0);
+        let next = (idx + 1) % len;
+        let tab_id = self.tabs[next].id;
+        self.select_tab(tab_id, window, cx);
+    }
+
+    pub(crate) fn reorder_tab(
+        &mut self,
+        dragged_id: usize,
+        target_id: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == dragged_id) else {
+            return;
+        };
+        let Some(to_idx) = self.tabs.iter().position(|t| t.id == target_id) else {
+            return;
+        };
+        // Keep Vault pinned at index 0.
+        if from_idx == 0 || to_idx == 0 || from_idx == to_idx {
+            return;
+        }
+        let item = self.tabs.remove(from_idx);
+        self.tabs.insert(to_idx, item);
+        cx.notify();
+    }
+
+    fn has_connected_ssh_in_tab(tab: &TabItem, cx: &App) -> bool {
+        if let TabContent::Terminal(tt) = &tab.content {
+            if tt.ssh_host.is_some() {
+                return tt.panes.values().any(|v| {
+                    !matches!(
+                        v.read(cx).state(),
+                        SessionState::Disconnected | SessionState::Failed(_)
+                    )
+                });
+            }
+        }
+        false
+    }
+
+    fn connected_ssh_tab_count(&self, cx: &App) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| Self::has_connected_ssh_in_tab(t, cx))
+            .count()
+    }
+
+    pub(crate) fn request_close_tab(&mut self, tab_id: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id && t.closable) else {
+            return;
+        };
+        if self.terminal_prefs.confirm_close_active_ssh && Self::has_connected_ssh_in_tab(tab, cx) {
+            self.close_confirm = Some(CloseConfirmTarget::CloseTab(tab_id, tab.title.to_string()));
+            cx.notify();
+            return;
+        }
+        self.close_tab(tab_id, cx);
+    }
+
+    pub(crate) fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.terminal_prefs.confirm_close_active_ssh {
+            let count = self.connected_ssh_tab_count(cx);
+            if count > 0 {
+                self.close_confirm = Some(CloseConfirmTarget::QuitApp(count));
+                cx.notify();
+                return;
+            }
+        }
+        cx.quit();
+    }
+
+    pub(crate) fn execute_close_confirm(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.close_confirm.take() else {
+            return;
+        };
+        match target {
+            CloseConfirmTarget::CloseTab(tab_id, _) => {
+                self.close_tab(tab_id, cx);
+            }
+            CloseConfirmTarget::QuitApp(_) => {
+                cx.quit();
+            }
+        }
+    }
+
     pub(crate) fn close_tab(&mut self, tab_id: usize, cx: &mut Context<Self>) {
+        self.reconnect_tasks.remove(&tab_id);
         let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id && t.closable) else {
             return;
         };
@@ -1690,7 +1890,7 @@ impl AppShell {
     }
 
     pub(crate) fn close_active_tab(&mut self, cx: &mut Context<Self>) {
-        self.close_tab(self.active_tab_id, cx);
+        self.request_close_tab(self.active_tab_id, cx);
     }
 
     // -------------------------------------------------------------------------
@@ -1767,7 +1967,8 @@ impl AppShell {
                                 backend
                             };
                             let title: SharedString = label.into();
-                            let new_view = shell.create_terminal_view(title.clone(), backend, cx);
+                            let new_view =
+                                shell.create_terminal_view(title.clone(), backend, Some(active_id), cx);
                             if let Some(tab) = shell.tabs.iter_mut().find(|t| t.id == active_id) {
                                 if let TabContent::Terminal(term_tab) = &mut tab.content {
                                     term_tab.split_active(axis, title, new_view);
@@ -1794,7 +1995,7 @@ impl AppShell {
         };
 
         let title: SharedString = "Local zsh".into();
-        let new_view = self.create_terminal_view(title.clone(), backend, cx);
+        let new_view = self.create_terminal_view(title.clone(), backend, None, cx);
         let fh = new_view.read(cx).focus_handle(cx);
 
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active_id) {
@@ -1849,6 +2050,7 @@ impl AppShell {
                     ssh_host,
                     cx,
                 )
+                .with_terminal_sync(true)
             }))
         } else {
             None
@@ -1865,7 +2067,159 @@ impl AppShell {
         }
     }
 
+    pub(crate) fn schedule_auto_reconnect(&mut self, tab_id: usize, cx: &mut Context<Self>) {
+        let is_ssh_tab = self.tabs.iter().any(|t| {
+            t.id == tab_id
+                && matches!(&t.content, TabContent::Terminal(tt) if tt.ssh_host.is_some())
+        });
+        if !is_ssh_tab || self.reconnect_tasks.contains_key(&tab_id) {
+            return;
+        }
+
+        let task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            for &delay_secs in &[3u64, 6, 12] {
+                for remaining in (1..=delay_secs).rev() {
+                    let keep_going = this
+                        .update(cx, |shell, cx| {
+                            let Some(tab) = shell.tabs.iter().find(|t| t.id == tab_id) else {
+                                return false;
+                            };
+                            let TabContent::Terminal(tt) = &tab.content else {
+                                return false;
+                            };
+                            let Some(view) = tt.active_view() else {
+                                return false;
+                            };
+                            let disconnected = matches!(
+                                view.read(cx).state(),
+                                SessionState::Disconnected | SessionState::Failed(_)
+                            );
+                            if !disconnected {
+                                view.update(cx, |v, cx| v.set_reconnect_status(None, cx));
+                                return false;
+                            }
+                            view.update(cx, |v, cx| {
+                                v.set_reconnect_status(
+                                    Some(format!(
+                                        "Disconnected — press any key to reconnect (auto in {remaining}s...)"
+                                    )),
+                                    cx,
+                                );
+                            });
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        let _ = this.update(cx, |shell, _| {
+                            shell.reconnect_tasks.remove(&tab_id);
+                        });
+                        return;
+                    }
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                }
+
+                let should_reconnect = this
+                    .update(cx, |shell, cx| {
+                        let Some(tab) = shell.tabs.iter().find(|t| t.id == tab_id) else {
+                            return false;
+                        };
+                        let TabContent::Terminal(tt) = &tab.content else {
+                            return false;
+                        };
+                        let Some(view) = tt.active_view() else {
+                            return false;
+                        };
+                        let disconnected = matches!(
+                            view.read(cx).state(),
+                            SessionState::Disconnected | SessionState::Failed(_)
+                        );
+                        if disconnected {
+                            view.update(cx, |v, cx| {
+                                v.set_reconnect_status(Some("Reconnecting...".to_string()), cx);
+                            });
+                            shell.reconnect_ssh_tab_inner(tab_id, false, cx);
+                            true
+                        } else {
+                            view.update(cx, |v, cx| v.set_reconnect_status(None, cx));
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !should_reconnect {
+                    let _ = this.update(cx, |shell, _| {
+                        shell.reconnect_tasks.remove(&tab_id);
+                    });
+                    return;
+                }
+
+                // Wait for the reconnect attempt to settle before trying the next backoff interval.
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let still_disconnected = this
+                    .update(cx, |shell, cx| {
+                        shell
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|t| match &t.content {
+                                TabContent::Terminal(tt) => tt.active_view(),
+                                _ => None,
+                            })
+                            .map(|v| {
+                                matches!(
+                                    v.read(cx).state(),
+                                    SessionState::Disconnected | SessionState::Failed(_)
+                                )
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !still_disconnected {
+                    let _ = this.update(cx, |shell, _| {
+                        shell.reconnect_tasks.remove(&tab_id);
+                    });
+                    return;
+                }
+            }
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.reconnect_tasks.remove(&tab_id);
+                if let Some(tab) = shell.tabs.iter().find(|t| t.id == tab_id) {
+                    if let TabContent::Terminal(tt) = &tab.content {
+                        if let Some(view) = tt.active_view() {
+                            let disconnected = matches!(
+                                view.read(cx).state(),
+                                SessionState::Disconnected | SessionState::Failed(_)
+                            );
+                            if disconnected {
+                                view.update(cx, |v, cx| {
+                                    v.set_reconnect_status(
+                                        Some("Disconnected — press any key to reconnect".to_string()),
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        });
+
+        self.reconnect_tasks.insert(tab_id, task);
+    }
+
     pub(crate) fn reconnect_ssh_tab(&mut self, tab_id: usize, cx: &mut Context<Self>) {
+        self.reconnect_ssh_tab_inner(tab_id, true, cx);
+    }
+
+    fn reconnect_ssh_tab_inner(
+        &mut self,
+        tab_id: usize,
+        cancel_auto_task: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if cancel_auto_task {
+            self.reconnect_tasks.remove(&tab_id);
+        }
         let host = self.tabs.iter().find_map(|t| {
             if t.id == tab_id {
                 if let TabContent::Terminal(tt) = &t.content {
@@ -1927,6 +2281,7 @@ impl AppShell {
             if let Ok(result) = rx.recv_async().await {
                 let _ = this.update(cx, |shell, cx| match result {
                     Ok((conn, backend)) => {
+                        shell.reconnect_tasks.remove(&tab_id);
                         shell.toast = None;
                         let backend = if !login_scripts.is_empty() {
                             LoginScriptBackend::wrap(
@@ -1938,7 +2293,21 @@ impl AppShell {
                             backend
                         };
                         let title: SharedString = label.clone().into();
-                        let new_view = shell.create_terminal_view(title.clone(), backend, cx);
+                        let tab_exists = shell.tabs.iter().any(|t| t.id == tab_id);
+                        let target_tab_id = if tab_exists {
+                            tab_id
+                        } else {
+                            let id = shell.next_tab_id;
+                            shell.next_tab_id += 1;
+                            id
+                        };
+                        let new_view = shell.create_terminal_view(
+                            title.clone(),
+                            backend,
+                            Some(target_tab_id),
+                            cx,
+                        );
+                        new_view.update(cx, |v, cx| v.set_reconnect_status(None, cx));
 
                         let monitor = HostMonitor::start(
                             conn,
@@ -1956,18 +2325,16 @@ impl AppShell {
                         }
 
                         // Fallback if the tab was closed while reconnecting.
-                        let id = shell.next_tab_id;
-                        shell.next_tab_id += 1;
                         let term_tab =
                             TerminalTab::new(title.clone(), new_view).with_ssh(host_clone, monitor);
                         shell.tabs.push(TabItem {
-                            id,
+                            id: target_tab_id,
                             title,
                             closable: true,
                             content: TabContent::Terminal(term_tab),
                         });
-                        shell.active_tab_id = id;
-                        shell.last_terminal_tab_id = Some(id);
+                        shell.active_tab_id = target_tab_id;
+                        shell.last_terminal_tab_id = Some(target_tab_id);
                         cx.notify();
                     }
                     Err(err) => {
@@ -2179,32 +2546,42 @@ impl AppShell {
                     .overflow_hidden()
                     .children(self.tabs.iter().map(|tab| {
                         let tab_id = tab.id;
+                        let tab_title = tab.title.clone();
                         let is_active = self.active_tab_id == tab_id;
                         let closable = tab.closable;
-                        let (is_terminal, is_alive, is_broadcast, ssh_host_dup) = match &tab.content
-                        {
-                            TabContent::Terminal(t) => {
-                                let alive = t
-                                    .active_view()
-                                    .map(|v| {
-                                        !matches!(
-                                            v.read(cx).state(),
-                                            SessionState::Disconnected | SessionState::Failed(_)
-                                        )
-                                    })
-                                    .unwrap_or(false);
-                                (
-                                    true,
-                                    alive,
-                                    t.broadcast_input,
-                                    if is_active { t.ssh_host.clone() } else { None },
-                                )
-                            }
-                            _ => (false, false, false, None),
-                        };
+                        let (is_terminal, is_alive, is_broadcast, ssh_host_dup, env_badge) =
+                            match &tab.content {
+                                TabContent::Terminal(t) => {
+                                    let alive = t
+                                        .active_view()
+                                        .map(|v| {
+                                            !matches!(
+                                                v.read(cx).state(),
+                                                SessionState::Disconnected
+                                                    | SessionState::Failed(_)
+                                            )
+                                        })
+                                        .unwrap_or(false);
+                                    let env = t.ssh_host.as_ref().and_then(|h| {
+                                        h.extra_config
+                                            .environment
+                                            .badge()
+                                            .zip(h.extra_config.environment.color_hex())
+                                    });
+                                    (
+                                        true,
+                                        alive,
+                                        t.broadcast_input,
+                                        if is_active { t.ssh_host.clone() } else { None },
+                                        env,
+                                    )
+                                }
+                                _ => (false, false, false, None, None),
+                            };
 
                         div()
                             .id(("tab", tab_id))
+                            .relative()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -2237,12 +2614,35 @@ impl AppShell {
                                 this.select_tab(tab_id, window, cx);
                             }))
                             .when(closable, |el| {
+                                let drag_title = tab_title.clone();
                                 el.on_mouse_down(
                                     MouseButton::Middle,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.close_tab(tab_id, cx);
+                                        this.request_close_tab(tab_id, cx);
                                     }),
+                                )
+                                .on_drag(TabDrag { tab_id }, move |_, _, _, cx| {
+                                    let title = drag_title.clone();
+                                    cx.new(move |_| TabDragGhost { title, palette })
+                                })
+                                .drag_over::<TabDrag>(move |style, _, _, _| {
+                                    style.border_color(palette.accent).bg(palette.accent_soft)
+                                })
+                                .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                                    this.reorder_tab(drag.tab_id, tab_id, cx);
+                                }))
+                            })
+                            .when_some(env_badge, |el, (_, hex)| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left(px(6.0))
+                                        .right(px(6.0))
+                                        .h(px(2.0))
+                                        .rounded_full()
+                                        .bg(gpui::rgb(hex)),
                                 )
                             })
                             .when(is_terminal, |el| {
@@ -2259,7 +2659,20 @@ impl AppShell {
                                         }),
                                 )
                             })
-                            .child(tab.title.clone())
+                            .child(tab_title)
+                            .when_some(env_badge, |el, (badge, hex)| {
+                                el.child(
+                                    div()
+                                        .px(px(4.0))
+                                        .py(px(0.5))
+                                        .rounded(px(3.0))
+                                        .flex_shrink_0()
+                                        .bg(gpui::rgba((hex << 8) | 0x2a))
+                                        .text_size(px(9.0))
+                                        .text_color(gpui::rgb(hex))
+                                        .child(badge),
+                                )
+                            })
                             .when_some(ssh_host_dup, |el, host| {
                                 el.child(
                                     div()
@@ -2291,7 +2704,7 @@ impl AppShell {
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.close_tab(tab_id, cx);
+                                            this.request_close_tab(tab_id, cx);
                                         }))
                                         .child("×"),
                                 )
@@ -2671,6 +3084,11 @@ impl AppShell {
                         host.label,
                         host.hostname.as_deref().unwrap_or("")
                     );
+                    let env_badge = host
+                        .extra_config
+                        .environment
+                        .badge()
+                        .zip(host.extra_config.environment.color_hex());
 
                     div()
                         .flex()
@@ -2701,6 +3119,20 @@ impl AppShell {
                                         .text_color(palette.accent)
                                         .child(host_badge),
                                 )
+                                .when_some(env_badge, |el, (badge, hex)| {
+                                    el.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .flex_shrink_0()
+                                            .bg(gpui::rgba((hex << 8) | 0x2a))
+                                            .border_1()
+                                            .border_color(gpui::rgba((hex << 8) | 0x66))
+                                            .text_color(gpui::rgb(hex))
+                                            .child(badge),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .font_family(SharedString::from("Menlo"))
@@ -3279,6 +3711,113 @@ impl AppShell {
                 ),
         )
     }
+
+    fn render_close_confirm_modal(
+        &self,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let target = self.close_confirm.as_ref()?;
+        let (title, msg, confirm_label) = match target {
+            CloseConfirmTarget::CloseTab(_, tab_title) => (
+                "Close Active SSH Session?",
+                format!(
+                    "Tab '{}' still has an active SSH connection. Closing it will terminate the session.",
+                    tab_title
+                ),
+                "Close Tab (Enter)",
+            ),
+            CloseConfirmTarget::QuitApp(count) => (
+                "Quit SunTerm?",
+                if *count == 1 {
+                    "You have 1 active SSH session. Quitting will disconnect it.".to_string()
+                } else {
+                    format!(
+                        "You have {} active SSH sessions. Quitting will disconnect all of them.",
+                        count
+                    )
+                },
+                "Quit SunTerm (Enter)",
+            ),
+        };
+
+        Some(
+            div()
+                .id("close-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgba(0x00000088))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_confirm = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("close-confirm-card")
+                        .flex()
+                        .flex_col()
+                        .w(px(400.0))
+                        .p(px(20.0))
+                        .gap(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.danger)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(div().text_base().text_color(palette.text).child(title))
+                        .child(div().text_xs().text_color(palette.text_muted).child(msg))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("close-confirm-cancel")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.bg)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .text_xs()
+                                        .text_color(palette.text)
+                                        .hover(|s| s.bg(palette.hover))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_confirm = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Cancel (Esc)"),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-confirm-accept")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.danger)
+                                        .text_xs()
+                                        .text_color(gpui::rgb(0xffffff))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.execute_close_confirm(cx);
+                                        }))
+                                        .child(confirm_label),
+                                ),
+                        ),
+                ),
+        )
+    }
 }
 
 impl Focusable for AppShell {
@@ -3300,6 +3839,7 @@ impl Render for AppShell {
 
         let palette = self.theme.palette();
         let has_confirm_delete = self.confirm_delete.is_some();
+        let has_close_confirm = self.close_confirm.is_some();
 
         div()
             .relative()
@@ -3382,6 +3922,12 @@ impl Render for AppShell {
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
                 let key = event.keystroke.key.as_str();
                 if key == "escape" {
+                    if this.close_confirm.is_some() {
+                        this.close_confirm = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.update_modal_open {
                         if !matches!(this.update_status, UpdateUiState::Installing { .. }) {
                             this.update_modal_open = false;
@@ -3407,10 +3953,16 @@ impl Render for AppShell {
                         cx.stop_propagation();
                         return;
                     }
+                } else if has_close_confirm && key == "enter" {
+                    this.execute_close_confirm(cx);
+                    cx.stop_propagation();
                 } else if has_confirm_delete && key == "enter" {
                     this.execute_confirm_delete(cx);
                     cx.stop_propagation();
                 }
+            }))
+            .on_action(cx.listener(|this, _: &Quit, _, cx| {
+                this.request_quit(cx);
             }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| {
                 this.check_for_updates(true, cx);
@@ -3423,6 +3975,39 @@ impl Render for AppShell {
             }))
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
                 this.close_active_tab(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab1, window, cx| {
+                this.select_tab_by_index(0, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab2, window, cx| {
+                this.select_tab_by_index(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab3, window, cx| {
+                this.select_tab_by_index(2, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab4, window, cx| {
+                this.select_tab_by_index(3, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab5, window, cx| {
+                this.select_tab_by_index(4, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab6, window, cx| {
+                this.select_tab_by_index(5, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab7, window, cx| {
+                this.select_tab_by_index(6, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab8, window, cx| {
+                this.select_tab_by_index(7, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab9, window, cx| {
+                this.select_tab_by_index(8, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
+                this.select_prev_tab(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                this.select_next_tab(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 this.toggle_theme(cx);
@@ -3475,6 +4060,10 @@ impl Render for AppShell {
             })
             // 4. ConfirmDelete modal
             .when_some(self.render_confirm_delete_modal(palette, cx), |el, modal| {
+                el.child(modal)
+            })
+            // 4b. CloseConfirm modal (active SSH tab / quit)
+            .when_some(self.render_close_confirm_modal(palette, cx), |el, modal| {
                 el.child(modal)
             })
             // 5. Software Update modal

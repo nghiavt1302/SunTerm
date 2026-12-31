@@ -14,7 +14,7 @@ pub use highlight::{
     CompiledHighlightRule, HighlightMatch, UrlMatch, find_line_highlights, find_url_at_col,
 };
 pub use input::keystroke_to_bytes;
-pub use osc133::{CommandBlock, CommandStatus, Osc133Marker, Osc133Parser};
+pub use osc133::{CommandBlock, CommandStatus, Osc7Parser, Osc133Marker, Osc133Parser};
 pub use tc_core::{CoreError, CoreResult, SessionBackend, SessionId, SessionState};
 pub use theme::{TerminalColorScheme, TerminalPalette};
 pub use view::{
@@ -479,5 +479,91 @@ mod tests {
         assert_eq!(prefs.font_size_px(), MIN_FONT_SIZE);
         prefs.set_font_size_px(42.0);
         assert_eq!(prefs.font_size_px(), MAX_FONT_SIZE);
+    }
+
+    #[test]
+    fn osc7_parser_handles_bel_st_percent_encoding_and_split_chunks() {
+        let mut parser = Osc7Parser::new();
+
+        // BEL-terminated with percent-encoded space and hostname prefix
+        assert_eq!(
+            parser.push(b"prefix\x1b]7;file://myhost/etc/nginx%20dir\x07suffix"),
+            Some("/etc/nginx dir".to_string())
+        );
+
+        // ST-terminated with empty hostname and UTF-8 percent-encoding (%C3%A9 = 'é')
+        assert_eq!(
+            parser.push(b"\x1b]7;file:///Users/dev/caf%C3%A9\x1b\\"),
+            Some("/Users/dev/café".to_string())
+        );
+
+        // Unrelated OSC payload is ignored and does not break following OSC 7
+        assert_eq!(
+            parser.push(b"\x1b]0;Window Title\x07\x1b]7;file://srv01/var/log\x07"),
+            Some("/var/log".to_string())
+        );
+
+        // Split across arbitrary chunks (BEL)
+        assert_eq!(parser.push(b"abc\x1b]7;file://host"), None);
+        assert_eq!(parser.push(b"/opt/my%20"), None);
+        assert_eq!(
+            parser.push(b"app\x07tail"),
+            Some("/opt/my app".to_string())
+        );
+
+        // Split across arbitrary chunks (ST split between ESC and \)
+        assert_eq!(parser.push(b"\x1b]7;file://h/tmp/test\x1b"), None);
+        assert_eq!(parser.push(b"\\done"), Some("/tmp/test".to_string()));
+
+        // Oversized payload is safely dropped without breaking subsequent OSC 7
+        let mut huge = b"\x1b]7;file://h/".to_vec();
+        huge.extend(std::iter::repeat_n(b'a', 2048));
+        huge.push(0x07);
+        assert_eq!(parser.push(&huge), None);
+        assert_eq!(
+            parser.push(b"\x1b]7;file://h/ok\x07"),
+            Some("/ok".to_string())
+        );
+
+        // Engine integration: feed_bytes updates engine.cwd()
+        let engine = TerminalEngine::new(80, 24);
+        assert_eq!(engine.cwd(), None);
+        engine.feed_bytes(b"\x1b]7;file://prod-1/srv/app%20v2\x07$ ");
+        assert_eq!(engine.cwd().as_deref(), Some("/srv/app v2"));
+    }
+
+    #[test]
+    fn engine_set_display_offset_clamps_properly() {
+        let engine = TerminalEngine::new(40, 4);
+        // No history yet: setting any offset stays at 0.
+        engine.set_display_offset(10);
+        assert_eq!(engine.display_offset(), 0);
+
+        // Feed 10 lines into a 4-row terminal -> 6 lines in history.
+        for i in 0..10 {
+            if i < 9 {
+                engine.feed_bytes(format!("row-{i}\r\n").as_bytes());
+            } else {
+                engine.feed_bytes(format!("row-{i}").as_bytes());
+            }
+        }
+        assert_eq!(engine.history_size(), 6);
+        assert_eq!(engine.display_offset(), 0);
+
+        // Scroll to middle of history.
+        engine.set_display_offset(3);
+        assert_eq!(engine.display_offset(), 3);
+
+        // Clamp above history_size to history_size.
+        engine.set_display_offset(999);
+        assert_eq!(engine.display_offset(), 6);
+
+        // Scroll back down partially.
+        engine.set_display_offset(2);
+        assert_eq!(engine.display_offset(), 2);
+
+        // Setting 0 returns cleanly to bottom.
+        engine.set_display_offset(0);
+        assert_eq!(engine.display_offset(), 0);
     }
 }

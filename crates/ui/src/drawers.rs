@@ -4,7 +4,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div,
     prelude::FluentBuilder, px,
 };
-use tc_core::{AuthMethod, ForwardType, Group, Host, PortForwardRule, Protocol, Snippet};
+use tc_core::{
+    AuthMethod, ForwardType, Group, Host, HostEnvironment, PortForwardRule, Protocol, Snippet,
+};
 use uuid::Uuid;
 
 use crate::quick_connect::fuzzy_match;
@@ -133,6 +135,7 @@ impl AppShell {
     pub(crate) fn open_add_host_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_protocol = Protocol::Ssh;
         self.host_auth_method = AuthMethod::Agent;
+        self.host_environment = HostEnvironment::None;
         self.host_selected_key_id = None;
         self.host_selected_jump_id = None;
         self.host_selected_group_id = self.selected_group_filter;
@@ -164,6 +167,7 @@ impl AppShell {
     fn populate_host_form_from(&mut self, host: &Host, label_override: Option<String>, cx: &mut Context<Self>) {
         self.host_protocol = host.protocol;
         self.host_auth_method = host.auth_method.unwrap_or(AuthMethod::Agent);
+        self.host_environment = host.extra_config.environment;
         self.host_selected_key_id = host.ssh_key_id;
         self.host_selected_jump_id = host.jump_host_id;
         self.host_selected_group_id = host.group_id;
@@ -1088,6 +1092,72 @@ impl AppShell {
                     )
                 })
             })
+            // Environment Selector
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().text_xs().text_color(palette.text).child("Environment"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(HostEnvironment::ALL.into_iter().enumerate().map(
+                                |(idx, env)| {
+                                    let active = self.host_environment == env;
+                                    let (bg_col, border_col, text_col) = if active {
+                                        if let Some(hex) = env.color_hex() {
+                                            (
+                                                gpui::rgba((hex << 8) | 0x33).into(),
+                                                gpui::rgb(hex).into(),
+                                                gpui::rgb(hex).into(),
+                                            )
+                                        } else {
+                                            (
+                                                palette.accent_soft,
+                                                palette.accent,
+                                                palette.accent,
+                                            )
+                                        }
+                                    } else {
+                                        (palette.bg, palette.border, palette.text_muted)
+                                    };
+                                    div()
+                                        .id(("drawer-host-env", idx))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(border_col)
+                                        .bg(bg_col)
+                                        .text_xs()
+                                        .text_color(text_col)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.host_environment = env;
+                                            cx.notify();
+                                        }))
+                                        .when_some(env.color_hex(), |el, hex| {
+                                            el.child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(gpui::rgb(hex)),
+                                            )
+                                        })
+                                        .child(env.label())
+                                },
+                            )),
+                    ),
+            )
             // Collapsible Advanced Section
             .child(
                 div()

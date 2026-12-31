@@ -11,7 +11,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, Processor};
 
-use crate::osc133::{CommandBlock, CommandStatus, Osc133Parser, Osc133Tracker};
+use crate::osc133::{CommandBlock, CommandStatus, Osc7Parser, Osc133Parser, Osc133Tracker};
 
 /// Dimensions helper implementing `alacritty_terminal::grid::Dimensions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +161,8 @@ struct EngineInner {
     log_file: Option<File>,
     osc133_parser: Osc133Parser,
     osc133_tracker: Osc133Tracker,
+    osc7_parser: Osc7Parser,
+    cwd: Option<String>,
 }
 
 /// Thread-safe terminal emulation engine wrapping `alacritty_terminal::Term`.
@@ -190,6 +192,8 @@ impl TerminalEngine {
                 log_file: None,
                 osc133_parser: Osc133Parser::new(),
                 osc133_tracker: Osc133Tracker::default(),
+                osc7_parser: Osc7Parser::new(),
+                cwd: None,
             })),
         }
     }
@@ -210,8 +214,13 @@ impl TerminalEngine {
             processor,
             osc133_parser,
             osc133_tracker,
+            osc7_parser,
+            cwd,
             ..
         } = &mut *inner;
+        if let Some(new_cwd) = osc7_parser.push(bytes) {
+            *cwd = Some(new_cwd);
+        }
         let markers = osc133_parser.advance_with_offsets(bytes);
         if markers.is_empty() {
             processor.advance(term, bytes);
@@ -347,6 +356,31 @@ impl TerminalEngine {
         if let Ok(mut inner) = self.inner.lock() {
             inner.term.scroll_display(Scroll::Bottom);
         }
+    }
+
+    /// Set the viewport scroll offset directly (`0` = live bottom, clamped to `0..=history_size`).
+    pub fn set_display_offset(&self, offset: usize) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let history_size = inner.term.grid().history_size();
+        let clamped = offset.min(history_size);
+        if clamped == 0 {
+            if inner.term.grid().display_offset() != 0 {
+                inner.term.scroll_display(Scroll::Bottom);
+            }
+            return;
+        }
+        let current = inner.term.grid().display_offset();
+        let delta = clamped as i64 - current as i64;
+        if delta != 0 {
+            inner.term.scroll_display(Scroll::Delta(delta as i32));
+        }
+    }
+
+    /// Latest working directory reported by the shell via OSC 7, if any.
+    pub fn cwd(&self) -> Option<String> {
+        self.inner.lock().ok().and_then(|inner| inner.cwd.clone())
     }
 
     /// Snapshot of currently tracked OSC 133 command blocks (oldest first).

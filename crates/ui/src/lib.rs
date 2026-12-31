@@ -14,9 +14,10 @@ pub mod updater;
 pub mod vault_views;
 
 pub use actions::{
-    CheckForUpdates, CloseTab, Copy, Cut, LockVault, NewSftpTab, NewTab, Paste, Quit, Redo,
-    SelectAll, SplitHorizontal, SplitVertical, ToggleBroadcast, ToggleQuickConnect, ToggleSidebar,
-    ToggleTheme, Undo,
+    CheckForUpdates, CloseTab, Copy, Cut, LockVault, NewSftpTab, NewTab, NextTab, Paste, PrevTab,
+    Quit, Redo, SelectAll, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
+    SelectTab7, SelectTab8, SelectTab9, SplitHorizontal, SplitVertical, ToggleBroadcast,
+    ToggleQuickConnect, ToggleSidebar, ToggleTheme, Undo,
 };
 pub use drawers::{ActiveDrawer, ConfirmDeleteTarget, ToastNotice};
 pub use file_editor::CodeEditor;

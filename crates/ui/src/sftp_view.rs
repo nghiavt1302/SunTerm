@@ -20,7 +20,7 @@ use tc_ssh::{HostKeyVerifier, SshConnection, SshConnectionPool};
 use tc_vault::Vault;
 use uuid::Uuid;
 
-use crate::file_editor::CodeEditor;
+use crate::file_editor::{CodeEditor, EditorLanguage};
 use crate::ssh_helper::{build_ssh_config_for_host, expand_tilde};
 use crate::text_input::TextInput;
 use crate::theme::{SharedTheme, ThemePalette};
@@ -43,7 +43,7 @@ enum SortColumn {
 #[derive(Debug, Clone)]
 struct InternalSftpDrag {
     source_side: PaneSide,
-    entry: FsEntry,
+    entries: Vec<FsEntry>,
 }
 
 struct DragGhostView {
@@ -135,6 +135,13 @@ struct SftpContextMenu {
     target_entry: Option<FsEntry>,
 }
 
+#[derive(Debug, Clone)]
+struct ChmodModalState {
+    side: PaneSide,
+    entry: FsEntry,
+    mode: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PaneSource {
     Local,
@@ -162,7 +169,9 @@ struct SftpPaneState {
     current_path: String,
     path_input: Entity<TextInput>,
     entries: Vec<FsEntry>,
-    selected_path: Option<String>,
+    selected_paths: HashSet<String>,
+    selection_anchor: Option<String>,
+    primary_selected: Option<String>,
     sort_column: SortColumn,
     sort_ascending: bool,
     loading: bool,
@@ -222,7 +231,9 @@ impl SftpPaneState {
             current_path: String::new(),
             path_input,
             entries: Vec::new(),
-            selected_path: None,
+            selected_paths: HashSet::new(),
+            selection_anchor: None,
+            primary_selected: None,
             sort_column: SortColumn::Name,
             sort_ascending: true,
             loading: false,
@@ -235,9 +246,80 @@ impl SftpPaneState {
         }
     }
 
+    fn clear_selection(&mut self) {
+        self.selected_paths.clear();
+        self.selection_anchor = None;
+        self.primary_selected = None;
+    }
+
+    fn select_single(&mut self, path: String) {
+        self.selected_paths.clear();
+        self.selected_paths.insert(path.clone());
+        self.selection_anchor = Some(path.clone());
+        self.primary_selected = Some(path);
+    }
+
+    fn toggle_select(&mut self, path: String) {
+        if self.selected_paths.remove(&path) {
+            if self.primary_selected.as_deref() == Some(path.as_str()) {
+                self.primary_selected = self
+                    .entries
+                    .iter()
+                    .find(|e| self.selected_paths.contains(&e.path))
+                    .map(|e| e.path.clone())
+                    .or_else(|| self.selected_paths.iter().next().cloned());
+            }
+            if self.selection_anchor.as_deref() == Some(path.as_str()) {
+                self.selection_anchor = self.primary_selected.clone();
+            }
+        } else {
+            self.selected_paths.insert(path.clone());
+            self.selection_anchor = Some(path.clone());
+            self.primary_selected = Some(path);
+        }
+    }
+
+    fn select_range(&mut self, target_path: &str, visible_paths: &[String]) {
+        let anchor = self
+            .selection_anchor
+            .as_deref()
+            .unwrap_or(target_path);
+        let range = compute_selection_range(visible_paths, anchor, target_path);
+        self.selected_paths = range.into_iter().collect();
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(target_path.to_string());
+        }
+        self.primary_selected = Some(target_path.to_string());
+    }
+
+    fn visible_paths(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| {
+                is_entry_visible(&e.name, self.show_hidden)
+                    && matches_filter(&e.name, &self.filter_query)
+            })
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
+    fn selected_entries(&self) -> Vec<FsEntry> {
+        self.entries
+            .iter()
+            .filter(|e| self.selected_paths.contains(&e.path))
+            .cloned()
+            .collect()
+    }
+
     fn selected_entry(&self) -> Option<&FsEntry> {
-        let sel = self.selected_path.as_deref()?;
-        self.entries.iter().find(|e| e.path == sel)
+        if let Some(primary) = self.primary_selected.as_deref() {
+            if let Some(entry) = self.entries.iter().find(|e| e.path == primary) {
+                return Some(entry);
+            }
+        }
+        self.entries
+            .iter()
+            .find(|e| self.selected_paths.contains(&e.path))
     }
 }
 
@@ -263,8 +345,12 @@ pub struct SftpTabView {
     create_input: Entity<TextInput>,
     rename_modal: Option<(PaneSide, FsEntry)>,
     rename_input: Entity<TextInput>,
-    confirm_delete: Option<(PaneSide, FsEntry)>,
+    chmod_modal: Option<ChmodModalState>,
+    chmod_input: Entity<TextInput>,
+    confirm_delete: Option<(PaneSide, Vec<FsEntry>)>,
     file_editor_modal: Option<FileEditorModalState>,
+    embedded_in_ssh: bool,
+    sync_with_terminal: bool,
     split_ratio: f32,
     dragging_split: Option<(f32, f32)>,
     panes_width: Arc<Mutex<f32>>,
@@ -323,6 +409,43 @@ impl SftpTabView {
                     window.defer(cx, move |_window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.rename_modal = None;
+                            cx.notify();
+                        });
+                    });
+                })
+        });
+        let view_chmod_change = cx.entity().downgrade();
+        let view_chmod_submit = cx.entity().downgrade();
+        let view_chmod_esc = cx.entity().downgrade();
+        let chmod_input = cx.new(|cx| {
+            TextInput::new("0644", false, theme.clone(), cx)
+                .on_change(move |val, window, cx| {
+                    let raw = val.to_string();
+                    let view = view_chmod_change.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if let Some(parsed) = parse_octal_mode(&raw) {
+                                if let Some(modal) = this.chmod_modal.as_mut() {
+                                    modal.mode = parsed;
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    });
+                })
+                .on_submit(move |_, window, cx| {
+                    let view = view_chmod_submit.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.submit_chmod(cx);
+                        });
+                    });
+                })
+                .on_escape(move |window, cx| {
+                    let view = view_chmod_esc.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.chmod_modal = None;
                             cx.notify();
                         });
                     });
@@ -424,8 +547,12 @@ impl SftpTabView {
             create_input,
             rename_modal: None,
             rename_input,
+            chmod_modal: None,
+            chmod_input,
             confirm_delete: None,
             file_editor_modal: None,
+            embedded_in_ssh: false,
+            sync_with_terminal: false,
             split_ratio: 0.5,
             dragging_split: None,
             panes_width: Arc::new(Mutex::new(1000.0)),
@@ -443,6 +570,21 @@ impl SftpTabView {
         }
 
         view
+    }
+
+    pub fn with_terminal_sync(mut self, enabled: bool) -> Self {
+        self.embedded_in_ssh = true;
+        self.sync_with_terminal = enabled;
+        self
+    }
+
+    pub fn sync_remote_cwd(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.sync_with_terminal
+            && self.right.source.is_remote()
+            && self.right.current_path != path
+        {
+            self.navigate_to(PaneSide::Right, path, cx);
+        }
     }
 
     fn pane(&self, side: PaneSide) -> &SftpPaneState {
@@ -470,7 +612,7 @@ impl SftpTabView {
             pane.loading = true;
             pane.error = None;
             pane.show_source_picker = false;
-            pane.selected_path = None;
+            pane.clear_selection();
         }
         cx.notify();
 
@@ -523,7 +665,7 @@ impl SftpTabView {
             pane.ssh_conn = None;
             pane.sudo_mode = false;
             pane.entries.clear();
-            pane.selected_path = None;
+            pane.clear_selection();
             pane.loading = true;
             pane.error = None;
             pane.show_source_picker = false;
@@ -602,7 +744,7 @@ impl SftpTabView {
             let pane = self.pane_mut(side);
             pane.loading = true;
             pane.error = None;
-            pane.selected_path = None;
+            pane.clear_selection();
         }
         cx.notify();
 
@@ -663,7 +805,7 @@ impl SftpTabView {
             let pane = self.pane_mut(side);
             pane.loading = true;
             pane.error = None;
-            pane.selected_path = None;
+            pane.clear_selection();
         }
         cx.notify();
 
@@ -798,35 +940,39 @@ impl SftpTabView {
         }
 
         let dest_dir = self.pane(dest_side).current_path.clone();
-        let name_exists = self
+        let existing_names: HashSet<String> = self
             .pane(dest_side)
             .entries
             .iter()
-            .any(|e| e.name == drag.entry.name);
+            .map(|e| e.name.clone())
+            .collect();
 
-        if name_exists {
-            self.pending_conflicts.push_back(DropConflict {
-                side: dest_side,
-                source: ConflictSource::Pane {
-                    source_side: drag.source_side,
-                    source_path: drag.entry.path.clone(),
-                },
-                dest_dir,
-                file_name: drag.entry.name.clone(),
-                is_dir: drag.entry.is_dir,
-            });
-            cx.notify();
-        } else {
-            self.enqueue_pane_transfer(
-                drag.source_side,
-                dest_side,
-                drag.entry.path.clone(),
-                dest_dir,
-                drag.entry.name.clone(),
-                drag.entry.is_dir,
-                cx,
-            );
+        for entry in &drag.entries {
+            if existing_names.contains(&entry.name) {
+                self.pending_conflicts.push_back(DropConflict {
+                    side: dest_side,
+                    source: ConflictSource::Pane {
+                        source_side: drag.source_side,
+                        source_path: entry.path.clone(),
+                    },
+                    dest_dir: dest_dir.clone(),
+                    file_name: entry.name.clone(),
+                    is_dir: entry.is_dir,
+                });
+            } else {
+                self.enqueue_pane_transfer(
+                    drag.source_side,
+                    dest_side,
+                    entry.path.clone(),
+                    dest_dir.clone(),
+                    entry.name.clone(),
+                    entry.is_dir,
+                    cx,
+                );
+            }
         }
+
+        cx.notify();
     }
 
     fn enqueue_pane_transfer(
@@ -1233,7 +1379,7 @@ impl SftpTabView {
                         if is_dotfile {
                             view.pane_mut(side).show_hidden = true;
                         }
-                        view.pane_mut(side).selected_path = Some(target_path);
+                        view.pane_mut(side).select_single(target_path);
                         view.refresh_pane(side, cx);
                     }
                     Err(err) => {
@@ -1298,7 +1444,7 @@ impl SftpTabView {
                             view.pane_mut(side).show_hidden = true;
                         }
                         view.refresh_pane(side, cx);
-                        view.pane_mut(side).selected_path = Some(new_path);
+                        view.pane_mut(side).select_single(new_path);
                     }
                     Err(err) => {
                         view.pane_mut(side).error = Some(format!("Rename failed: {err}"));
@@ -1310,14 +1456,32 @@ impl SftpTabView {
         .detach();
     }
 
-    fn delete_entry(&mut self, side: PaneSide, entry: FsEntry, cx: &mut Context<Self>) {
-        let Some(provider) = self.pane(side).provider.clone() else {
+    fn submit_chmod(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.chmod_modal.clone() else {
+            return;
+        };
+        let raw = self.chmod_input.read(cx).value().to_string();
+        let Some(mode) = parse_octal_mode(&raw) else {
+            self.pane_mut(modal.side).error =
+                Some("Invalid octal mode (expected 3–4 octal digits, e.g. 755).".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(provider) = self.pane(modal.side).provider.clone() else {
+            self.chmod_modal = None;
+            cx.notify();
             return;
         };
 
+        self.chmod_modal = None;
+        self.pane_mut(modal.side).error = None;
+        cx.notify();
+
+        let path = modal.entry.path;
+        let side = modal.side;
         let (tx, rx) = flume::bounded(1);
         self.tokio_handle.spawn(async move {
-            let res = provider.remove(&entry.path, entry.is_dir).await;
+            let res = provider.chmod(&path, mode).await;
             let _ = tx.send(res);
         });
 
@@ -1326,7 +1490,42 @@ impl SftpTabView {
                 let _ = this.update(cx, |view, cx| match result {
                     Ok(()) => view.refresh_pane(side, cx),
                     Err(err) => {
-                        view.pane_mut(side).error = Some(format!("Delete failed: {err}"));
+                        view.pane_mut(side).error = Some(format!("chmod failed: {err}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn delete_entries(&mut self, side: PaneSide, entries: Vec<FsEntry>, cx: &mut Context<Self>) {
+        if entries.is_empty() {
+            return;
+        }
+        let Some(provider) = self.pane(side).provider.clone() else {
+            return;
+        };
+
+        let (tx, rx) = flume::bounded(1);
+        self.tokio_handle.spawn(async move {
+            let mut errors = Vec::new();
+            for entry in entries {
+                if let Err(err) = provider.remove(&entry.path, entry.is_dir).await {
+                    errors.push(format!("{}: {err}", entry.name));
+                }
+            }
+            let _ = tx.send(errors);
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Ok(errors) = rx.recv_async().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.pane_mut(side).clear_selection();
+                    view.refresh_pane(side, cx);
+                    if !errors.is_empty() {
+                        view.pane_mut(side).error =
+                            Some(format!("Delete failed: {}", errors.join("; ")));
                         cx.notify();
                     }
                 });
@@ -1341,26 +1540,29 @@ impl SftpTabView {
             PaneSide::Right => PaneSide::Left,
         };
 
-        let Some(entry) = self.pane(from_side).selected_entry().cloned() else {
+        let entries = self.pane(from_side).selected_entries();
+        if entries.is_empty() {
             self.pane_mut(from_side).error = Some("Select a file or folder to transfer".to_string());
             cx.notify();
             return;
-        };
+        }
 
         let dst_dir = self.pane(to_side).current_path.clone();
         if dst_dir.is_empty() || self.pane(to_side).provider.is_none() {
             return;
         }
 
-        self.enqueue_pane_transfer(
-            from_side,
-            to_side,
-            entry.path,
-            dst_dir,
-            entry.name,
-            entry.is_dir,
-            cx,
-        );
+        for entry in entries {
+            self.enqueue_pane_transfer(
+                from_side,
+                to_side,
+                entry.path,
+                dst_dir.clone(),
+                entry.name,
+                entry.is_dir,
+                cx,
+            );
+        }
     }
 
     fn open_builtin_editor(
@@ -1389,8 +1591,9 @@ impl SftpTabView {
         let view_change = cx.entity().downgrade();
         let view_save = cx.entity().downgrade();
         let view_escape = cx.entity().downgrade();
+        let language = EditorLanguage::from_filename(&entry.name);
         let editor = cx.new(|cx| {
-            CodeEditor::new(String::new(), self.theme.clone(), cx)
+            let mut ed = CodeEditor::new(String::new(), self.theme.clone(), cx)
                 .on_change(move |_window, cx| {
                     let _ = view_change.update(cx, |this, cx| {
                         if let Some(modal) = this.file_editor_modal.as_mut() {
@@ -1410,7 +1613,9 @@ impl SftpTabView {
                     let _ = view_escape.update(cx, |this, cx| {
                         this.request_close_builtin_editor(cx);
                     });
-                })
+                });
+            ed.set_language(language, cx);
+            ed
         });
 
         let file_path = entry.path.clone();
@@ -1643,6 +1848,40 @@ impl SftpTabView {
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
+                            .when(self.embedded_in_ssh && side == PaneSide::Right, |el| {
+                                let sync_on = self.sync_with_terminal;
+                                el.child(
+                                    div()
+                                        .id("sftp-sync-cd-toggle")
+                                        .px(px(7.0))
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .bg(if sync_on {
+                                            palette.accent_soft
+                                        } else {
+                                            palette.bg
+                                        })
+                                        .border_1()
+                                        .border_color(if sync_on {
+                                            palette.accent
+                                        } else {
+                                            palette.border
+                                        })
+                                        .text_xs()
+                                        .text_color(if sync_on {
+                                            palette.accent
+                                        } else {
+                                            palette.text_muted
+                                        })
+                                        .hover(|s| s.bg(palette.hover).text_color(palette.text))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sync_with_terminal = !this.sync_with_terminal;
+                                            cx.notify();
+                                        }))
+                                        .child("⇄ Sync cd"),
+                                )
+                            })
                             .when(pane.source.is_remote(), |el| {
                                 let is_sudo = pane.sudo_mode;
                                 el.child(
@@ -2085,7 +2324,17 @@ impl SftpTabView {
                             })
                             .enumerate()
                             .map(|(idx, entry)| {
-                        let is_selected = pane.selected_path.as_deref() == Some(entry.path.as_str());
+                        let is_selected = pane.selected_paths.contains(&entry.path);
+                        let drag_entries = if is_selected {
+                            let sel = pane.selected_entries();
+                            if sel.is_empty() {
+                                vec![entry.clone()]
+                            } else {
+                                sel
+                            }
+                        } else {
+                            vec![entry.clone()]
+                        };
                         let entry_path = entry.path.clone();
                         let entry_for_ctx = entry.clone();
                         let entry_for_click = entry.clone();
@@ -2119,11 +2368,16 @@ impl SftpTabView {
                             .on_drag(
                                 InternalSftpDrag {
                                     source_side: side,
-                                    entry: entry.clone(),
+                                    entries: drag_entries,
                                 },
                                 move |drag, _, _, cx| {
-                                    let label = drag.entry.name.clone();
-                                    let is_dir = drag.entry.is_dir;
+                                    let (label, is_dir) = if drag.entries.len() > 1 {
+                                        (format!("{} items", drag.entries.len()), false)
+                                    } else if let Some(first) = drag.entries.first() {
+                                        (first.name.clone(), first.is_dir)
+                                    } else {
+                                        ("0 items".to_string(), false)
+                                    };
                                     cx.new(move |_| DragGhostView {
                                         label,
                                         is_dir,
@@ -2135,8 +2389,11 @@ impl SftpTabView {
                                 MouseButton::Right,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.pane_mut(side).selected_path =
-                                        Some(entry_for_ctx.path.clone());
+                                    if !this.pane(side).selected_paths.contains(&entry_for_ctx.path)
+                                    {
+                                        this.pane_mut(side)
+                                            .select_single(entry_for_ctx.path.clone());
+                                    }
                                     this.context_menu = Some(SftpContextMenu {
                                         side,
                                         position: event.position,
@@ -2147,24 +2404,30 @@ impl SftpTabView {
                             )
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 this.context_menu = None;
-                                let already_selected = this.pane(side).selected_path.as_deref()
-                                    == Some(entry_path.as_str());
-                                this.pane_mut(side).selected_path = Some(entry_path.clone());
-                                if entry_is_dir {
-                                    if event.click_count() >= 2 || already_selected {
-                                        this.navigate_to(side, entry_path.clone(), cx);
+                                let modifiers = event.modifiers();
+                                if modifiers.platform {
+                                    this.pane_mut(side).toggle_select(entry_path.clone());
+                                    cx.notify();
+                                } else if modifiers.shift {
+                                    let visible = this.pane(side).visible_paths();
+                                    this.pane_mut(side).select_range(&entry_path, &visible);
+                                    cx.notify();
+                                } else {
+                                    this.pane_mut(side).select_single(entry_path.clone());
+                                    if event.click_count() >= 2 {
+                                        if entry_is_dir {
+                                            this.navigate_to(side, entry_path.clone(), cx);
+                                        } else {
+                                            this.open_builtin_editor(
+                                                side,
+                                                entry_for_click.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                     } else {
                                         cx.notify();
                                     }
-                                } else if event.click_count() >= 2 {
-                                    this.open_builtin_editor(
-                                        side,
-                                        entry_for_click.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                } else {
-                                    cx.notify();
                                 }
                             }))
                             .child(
@@ -2223,14 +2486,29 @@ impl SftpTabView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let side = menu.side;
-        let copy_label = match side {
-            PaneSide::Left => "Copy to Right →",
-            PaneSide::Right => "← Copy to Left",
+        let selected_entries = self.pane(side).selected_entries();
+        let selected_count = selected_entries.len();
+        let copy_label = if selected_count > 1 {
+            match side {
+                PaneSide::Left => format!("Copy {selected_count} items →"),
+                PaneSide::Right => format!("← Copy {selected_count} items"),
+            }
+        } else {
+            match side {
+                PaneSide::Left => "Copy to Right →".to_string(),
+                PaneSide::Right => "← Copy to Left".to_string(),
+            }
+        };
+        let delete_label = if selected_count > 1 {
+            format!("Delete ({selected_count} items)")
+        } else {
+            "Delete".to_string()
         };
         let target_is_file = menu.target_entry.as_ref().map(|e| !e.is_dir).unwrap_or(false);
         let has_target = menu.target_entry.is_some();
+        let single_target = has_target && selected_count == 1;
 
-        let item_row = |id: &'static str, label: &'static str, is_danger: bool| {
+        let item_row = |id: &'static str, label: String, is_danger: bool| {
             let text_color = if is_danger {
                 palette.danger
             } else {
@@ -2280,7 +2558,7 @@ impl SftpTabView {
                             .id("sftp-ctx-menu")
                             .flex()
                             .flex_col()
-                            .w(px(190.0))
+                            .w(px(205.0))
                             .p(px(4.0))
                             .gap(px(2.0))
                             .rounded(px(6.0))
@@ -2294,74 +2572,117 @@ impl SftpTabView {
                             .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                 cx.stop_propagation();
                             })
-                            .when(target_is_file, |el| {
+                            .when(single_target && target_is_file, |el| {
                                 let entry = menu.target_entry.clone();
                                 el.child(
-                                    item_row("sftp-ctx-edit-file", "Edit File", false).on_click(
-                                        cx.listener(move |this, _, window, cx| {
+                                    item_row("sftp-ctx-edit-file", "Edit File".to_string(), false)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             this.context_menu = None;
                                             if let Some(entry) = entry.clone() {
                                                 this.open_builtin_editor(side, entry, window, cx);
                                             }
-                                        }),
-                                    ),
+                                        })),
                                 )
                             })
                             .when(has_target, |el| {
                                 let entry_for_rename = menu.target_entry.clone();
-                                let entry_for_copy_path = menu.target_entry.clone();
-                                el.child(item_row("sftp-ctx-copy", copy_label, false).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.context_menu = None;
-                                        this.enqueue_copy(side, cx);
-                                    }),
-                                ))
-                                .child(
-                                    item_row("sftp-ctx-rename", "Rename...", false).on_click(
-                                        cx.listener(move |this, _, window, cx| {
+                                let entry_for_chmod = menu.target_entry.clone();
+                                let paths_for_copy: Vec<String> = if selected_entries.is_empty() {
+                                    menu.target_entry
+                                        .iter()
+                                        .map(|e| e.path.clone())
+                                        .collect()
+                                } else {
+                                    selected_entries.iter().map(|e| e.path.clone()).collect()
+                                };
+                                el.child(
+                                    item_row("sftp-ctx-copy", copy_label.clone(), false).on_click(
+                                        cx.listener(move |this, _, _, cx| {
                                             this.context_menu = None;
-                                            if let Some(entry) = entry_for_rename.clone() {
-                                                let current_name = entry.name.clone();
-                                                this.rename_modal = Some((side, entry));
-                                                this.rename_input.update(cx, |inp, cx| {
-                                                    inp.set_value(current_name, cx);
+                                            this.enqueue_copy(side, cx);
+                                        }),
+                                    ),
+                                )
+                                .when(single_target, |el| {
+                                    el.child(
+                                        item_row("sftp-ctx-rename", "Rename...".to_string(), false)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.context_menu = None;
+                                                if let Some(entry) = entry_for_rename.clone() {
+                                                    let current_name = entry.name.clone();
+                                                    this.rename_modal = Some((side, entry));
+                                                    this.rename_input.update(cx, |inp, cx| {
+                                                        inp.set_value(current_name, cx);
+                                                    });
+                                                    let fh = this
+                                                        .rename_input
+                                                        .read(cx)
+                                                        .focus_handle(cx);
+                                                    window.defer(cx, move |window, cx| {
+                                                        window.focus(&fh, cx);
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        item_row(
+                                            "sftp-ctx-chmod",
+                                            "Permissions (chmod)...".to_string(),
+                                            false,
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.context_menu = None;
+                                            if let Some(entry) = entry_for_chmod.clone() {
+                                                let mode =
+                                                    entry.permissions.unwrap_or(0o644) & 0o7777;
+                                                this.chmod_modal = Some(ChmodModalState {
+                                                    side,
+                                                    entry,
+                                                    mode,
+                                                });
+                                                this.chmod_input.update(cx, |inp, cx| {
+                                                    inp.set_value(format!("{mode:03o}"), cx);
                                                 });
                                                 let fh =
-                                                    this.rename_input.read(cx).focus_handle(cx);
+                                                    this.chmod_input.read(cx).focus_handle(cx);
                                                 window.defer(cx, move |window, cx| {
                                                     window.focus(&fh, cx);
                                                 });
                                                 cx.notify();
                                             }
-                                        }),
-                                    ),
-                                )
+                                        })),
+                                    )
+                                })
                                 .child(
-                                    item_row("sftp-ctx-copy-path", "Copy Path", false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
+                                    item_row("sftp-ctx-copy-path", "Copy Path".to_string(), false)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             this.context_menu = None;
-                                            if let Some(entry) = entry_for_copy_path.clone() {
+                                            if !paths_for_copy.is_empty() {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    entry.path,
+                                                    paths_for_copy.join("\n"),
                                                 ));
                                             }
                                             cx.notify();
-                                        }),
-                                    ),
+                                        })),
                                 )
                             })
                             .when(has_target, |el| {
-                                let entry_for_delete = menu.target_entry.clone();
+                                let entries_for_delete = if selected_entries.is_empty() {
+                                    menu.target_entry.clone().into_iter().collect()
+                                } else {
+                                    selected_entries.clone()
+                                };
                                 el.child(
-                                    item_row("sftp-ctx-delete", "Delete", true).on_click(
-                                        cx.listener(move |this, _, _, cx| {
+                                    item_row("sftp-ctx-delete", delete_label.clone(), true)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             this.context_menu = None;
-                                            if let Some(entry) = entry_for_delete.clone() {
-                                                this.confirm_delete = Some((side, entry));
+                                            if !entries_for_delete.is_empty() {
+                                                this.confirm_delete =
+                                                    Some((side, entries_for_delete.clone()));
                                                 cx.notify();
                                             }
-                                        }),
-                                    ),
+                                        })),
                                 )
                                 .child(
                                     div()
@@ -2372,28 +2693,30 @@ impl SftpTabView {
                                 )
                             })
                             .child(
-                                item_row("sftp-ctx-new-file", "New File...", false).on_click(
-                                    cx.listener(move |this, _, window, cx| {
+                                item_row("sftp-ctx-new-file", "New File...".to_string(), false)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_create_modal(
                                             side,
                                             CreateItemKind::File,
                                             window,
                                             cx,
                                         );
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(
-                                item_row("sftp-ctx-new-folder", "New Folder...", false).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.open_create_modal(
-                                            side,
-                                            CreateItemKind::Folder,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                ),
+                                item_row(
+                                    "sftp-ctx-new-folder",
+                                    "New Folder...".to_string(),
+                                    false,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_create_modal(
+                                        side,
+                                        CreateItemKind::Folder,
+                                        window,
+                                        cx,
+                                    );
+                                })),
                             )
                             .when(!has_target, |el| {
                                 el.child(
@@ -2404,12 +2727,11 @@ impl SftpTabView {
                                         .bg(palette.border),
                                 )
                                 .child(
-                                    item_row("sftp-ctx-refresh", "Refresh", false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
+                                    item_row("sftp-ctx-refresh", "Refresh".to_string(), false)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             this.context_menu = None;
                                             this.refresh_pane(side, cx);
-                                        }),
-                                    ),
+                                        })),
                                 )
                             }),
                     ),
@@ -2716,11 +3038,10 @@ impl SftpTabView {
                                     .when_some(status_badge, |el, (label, color)| {
                                         el.child(div().text_color(color).child(label))
                                     })
-                                    .child(
-                                        div()
-                                            .text_color(palette.text_muted)
-                                            .child("UTF-8 • LF"),
-                                    ),
+                                    .child(div().text_color(palette.text_muted).child(format!(
+                                        "UTF-8 • LF • {}",
+                                        modal.editor.read(cx).language().label()
+                                    ))),
                             ),
                     ),
             )
@@ -2950,21 +3271,298 @@ impl SftpTabView {
             )
     }
 
-    fn render_confirm_delete_modal(
+    fn render_chmod_modal(
         &self,
-        side: PaneSide,
-        entry: &FsEntry,
+        modal: &ChmodModalState,
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let entry_for_delete = entry.clone();
-        let message = if entry.is_dir {
-            format!(
-                "Are you sure you want to delete \"{}\"? This will permanently delete the folder and all of its contents.",
-                entry.name
+        let mode = modal.mode;
+        let symbolic = format_permissions(Some(mode));
+        let raw_octal = self.chmod_input.read(cx).value().to_string();
+        let octal_valid = parse_octal_mode(&raw_octal).is_some();
+
+        let rows: [(&str, [(u32, &'static str); 3]); 3] = [
+            (
+                "Owner",
+                [
+                    (0o400, "sftp-chmod-or"),
+                    (0o200, "sftp-chmod-ow"),
+                    (0o100, "sftp-chmod-ox"),
+                ],
+            ),
+            (
+                "Group",
+                [
+                    (0o040, "sftp-chmod-gr"),
+                    (0o020, "sftp-chmod-gw"),
+                    (0o010, "sftp-chmod-gx"),
+                ],
+            ),
+            (
+                "Other",
+                [
+                    (0o004, "sftp-chmod-tr"),
+                    (0o002, "sftp-chmod-tw"),
+                    (0o001, "sftp-chmod-tx"),
+                ],
+            ),
+        ];
+
+        div()
+            .id("sftp-chmod-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0.0, 0.0, 0.0, 0.55))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.chmod_modal = None;
+                    cx.notify();
+                }),
             )
+            .child(
+                div()
+                    .id("sftp-chmod-dialog")
+                    .flex()
+                    .flex_col()
+                    .w(px(420.0))
+                    .p(px(18.0))
+                    .gap(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(palette.text)
+                                            .child("Permissions (chmod)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(palette.bg)
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .font_family(SharedString::from("Menlo"))
+                                            .text_xs()
+                                            .text_color(palette.accent)
+                                            .child(format!("{symbolic} ({mode:03o})")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(modal.entry.name.clone()),
+                            ),
+                    )
+                    // 3x3 permission checkbox grid
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .p(px(10.0))
+                            .gap(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(palette.bg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(div().w(px(72.0)).child(""))
+                                    .child(div().flex_1().child("Read (4)"))
+                                    .child(div().flex_1().child("Write (2)"))
+                                    .child(div().flex_1().child("Execute (1)")),
+                            )
+                            .children(rows.into_iter().map(|(label, bits)| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .w(px(72.0))
+                                            .text_color(palette.text)
+                                            .child(label),
+                                    )
+                                    .children(bits.into_iter().map(|(bit, id)| {
+                                        let checked = (mode & bit) != 0;
+                                        div()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .id(id)
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(4.0))
+                                                    .bg(if checked {
+                                                        palette.accent_soft
+                                                    } else {
+                                                        palette.surface
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if checked {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.border
+                                                    })
+                                                    .text_color(if checked {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.text_muted
+                                                    })
+                                                    .hover(|s| s.bg(palette.hover))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(m) = this.chmod_modal.as_mut() {
+                                                            m.mode ^= bit;
+                                                            let octal = format!("{:03o}", m.mode);
+                                                            this.chmod_input.update(
+                                                                cx,
+                                                                |inp, cx| inp.set_value(octal, cx),
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(if checked { "✓" } else { "" }),
+                                            )
+                                    }))
+                            })),
+                    )
+                    // Octal input field
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("Octal mode (e.g. 755 or 0644):"),
+                            )
+                            .child(self.chmod_input.clone())
+                            .when(!octal_valid, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.danger)
+                                        .child("Enter 3 or 4 octal digits (0–7)."),
+                                )
+                            }),
+                    )
+                    // Footer buttons
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("sftp-chmod-cancel")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.bg)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .text_xs()
+                                    .text_color(palette.text)
+                                    .hover(|s| s.bg(palette.hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.chmod_modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("sftp-chmod-apply")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(if octal_valid {
+                                        palette.accent
+                                    } else {
+                                        palette.accent_soft
+                                    })
+                                    .text_xs()
+                                    .text_color(if octal_valid {
+                                        palette.accent_fg
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .when(octal_valid, |el| el.cursor_pointer())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_chmod(cx);
+                                    }))
+                                    .child("Apply"),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_confirm_delete_modal(
+        &self,
+        side: PaneSide,
+        entries: &[FsEntry],
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let entries_for_delete = entries.to_vec();
+        let message = if entries.len() == 1 {
+            let entry = &entries[0];
+            if entry.is_dir {
+                format!(
+                    "Are you sure you want to delete \"{}\"? This will permanently delete the folder and all of its contents.",
+                    entry.name
+                )
+            } else {
+                format!("Are you sure you want to delete \"{}\"?", entry.name)
+            }
         } else {
-            format!("Are you sure you want to delete \"{}\"?", entry.name)
+            let has_dir = entries.iter().any(|e| e.is_dir);
+            if has_dir {
+                format!(
+                    "Delete {} selected items? Selected folders and all of their contents will be permanently deleted.",
+                    entries.len()
+                )
+            } else {
+                format!("Delete {} selected items?", entries.len())
+            }
         };
 
         div()
@@ -3047,7 +3645,7 @@ impl SftpTabView {
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.confirm_delete = None;
-                                        this.delete_entry(side, entry_for_delete.clone(), cx);
+                                        this.delete_entries(side, entries_for_delete.clone(), cx);
                                         cx.notify();
                                     }))
                                     .child("Delete"),
@@ -3686,7 +4284,7 @@ impl Render for SftpTabView {
             .size_full()
             .bg(palette.bg)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                if let Some((side, entry)) = this.confirm_delete.clone() {
+                if let Some((side, entries)) = this.confirm_delete.clone() {
                     match event.keystroke.key.as_str() {
                         "escape" => {
                             this.confirm_delete = None;
@@ -3695,7 +4293,7 @@ impl Render for SftpTabView {
                         }
                         "enter" => {
                             this.confirm_delete = None;
-                            this.delete_entry(side, entry, cx);
+                            this.delete_entries(side, entries, cx);
                             cx.notify();
                             cx.stop_propagation();
                         }
@@ -3836,8 +4434,11 @@ impl Render for SftpTabView {
             .when_some(self.rename_modal.as_ref(), |el, (_side, entry)| {
                 el.child(self.render_rename_modal(entry, palette, cx))
             })
-            .when_some(self.confirm_delete.as_ref(), |el, (side, entry)| {
-                el.child(self.render_confirm_delete_modal(*side, entry, palette, cx))
+            .when_some(self.chmod_modal.as_ref(), |el, modal| {
+                el.child(self.render_chmod_modal(modal, palette, cx))
+            })
+            .when_some(self.confirm_delete.as_ref(), |el, (side, entries)| {
+                el.child(self.render_confirm_delete_modal(*side, entries, palette, cx))
             })
             .when_some(self.file_editor_modal.as_ref(), |el, modal| {
                 el.child(self.render_file_editor_modal(modal, palette, cx))
@@ -3850,6 +4451,40 @@ impl Render for SftpTabView {
 
 pub(crate) fn clamp_split_ratio(start_ratio: f32, delta_px: f32, total_px: f32) -> f32 {
     (start_ratio + delta_px / total_px.max(300.0)).clamp(0.20, 0.80)
+}
+
+pub(crate) fn parse_octal_mode(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if !(3..=4).contains(&trimmed.len()) {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return None;
+    }
+    let mode = u32::from_str_radix(trimmed, 8).ok()?;
+    if mode > 0o7777 {
+        return None;
+    }
+    Some(mode)
+}
+
+pub(crate) fn compute_selection_range(
+    visible_paths: &[String],
+    anchor: &str,
+    target: &str,
+) -> Vec<String> {
+    let Some(target_idx) = visible_paths.iter().position(|p| p == target) else {
+        return Vec::new();
+    };
+    let Some(anchor_idx) = visible_paths.iter().position(|p| p == anchor) else {
+        return vec![target.to_string()];
+    };
+    let (lo, hi) = if anchor_idx <= target_idx {
+        (anchor_idx, target_idx)
+    } else {
+        (target_idx, anchor_idx)
+    };
+    visible_paths[lo..=hi].to_vec()
 }
 
 async fn enqueue_provider_directory_recursive(
@@ -4180,5 +4815,51 @@ mod tests {
         assert!((clamp_split_ratio(0.5, -800.0, 1000.0) - 0.20).abs() < 1e-6);
         // Floor total_px at 300.0
         assert!((clamp_split_ratio(0.5, 60.0, 0.0) - 0.70).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_octal_mode_cases() {
+        assert_eq!(parse_octal_mode("755"), Some(0o755));
+        assert_eq!(parse_octal_mode("0644"), Some(0o644));
+        assert_eq!(parse_octal_mode("  600  "), Some(0o600));
+        assert_eq!(parse_octal_mode("4755"), Some(0o4755));
+        assert_eq!(parse_octal_mode("7777"), Some(0o7777));
+        assert_eq!(parse_octal_mode("000"), Some(0o000));
+
+        assert_eq!(parse_octal_mode(""), None);
+        assert_eq!(parse_octal_mode("75"), None);
+        assert_eq!(parse_octal_mode("00755"), None);
+        assert_eq!(parse_octal_mode("758"), None);
+        assert_eq!(parse_octal_mode("999"), None);
+        assert_eq!(parse_octal_mode("rwx"), None);
+        assert_eq!(parse_octal_mode("-755"), None);
+    }
+
+    #[test]
+    fn compute_selection_range_cases() {
+        let visible: Vec<String> = ["/a", "/b", "/c", "/d", "/e"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        // Forward range
+        assert_eq!(
+            compute_selection_range(&visible, "/b", "/d"),
+            vec!["/b", "/c", "/d"]
+        );
+        // Reverse range
+        assert_eq!(
+            compute_selection_range(&visible, "/d", "/b"),
+            vec!["/b", "/c", "/d"]
+        );
+        // Single item (anchor == target)
+        assert_eq!(compute_selection_range(&visible, "/c", "/c"), vec!["/c"]);
+        // Missing anchor falls back to target alone
+        assert_eq!(
+            compute_selection_range(&visible, "/missing", "/c"),
+            vec!["/c"]
+        );
+        // Missing target yields empty range
+        assert!(compute_selection_range(&visible, "/a", "/missing").is_empty());
     }
 }

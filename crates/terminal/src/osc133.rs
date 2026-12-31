@@ -2,6 +2,7 @@
 
 const DEFAULT_MAX_BLOCKS: usize = 500;
 const MAX_OSC_PAYLOAD_BYTES: usize = 256;
+const MAX_OSC7_PAYLOAD_BYTES: usize = 1024;
 
 /// Execution status of a shell command delimited by OSC 133 markers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,5 +272,168 @@ impl Osc133Tracker {
             .rev()
             .find(|b| b.prompt_line == abs_line)
             .map(|b| b.status)
+    }
+}
+
+/// Stateful byte-stream scanner for OSC 7 current working directory sequences
+/// (`\x1b]7;file://<host>/<path>\x07` or `\x1b]7;file://<host>/<path>\x1b\\`).
+///
+/// Handles sequences split across arbitrary byte chunks and ignores unrelated OSC
+/// payloads safely with a bounded buffer (`MAX_OSC7_PAYLOAD_BYTES = 1024`).
+#[derive(Debug, Clone)]
+pub struct Osc7Parser {
+    state: ParserState,
+    buf: Vec<u8>,
+}
+
+impl Default for Osc7Parser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Osc7Parser {
+    pub fn new() -> Self {
+        Self {
+            state: ParserState::Idle,
+            buf: Vec::with_capacity(64),
+        }
+    }
+
+    /// Scan `bytes` and return the latest parsed CWD path if one or more OSC 7
+    /// sequences completed within this chunk.
+    pub fn push(&mut self, bytes: &[u8]) -> Option<String> {
+        let mut latest: Option<String> = None;
+
+        for &b in bytes {
+            match self.state {
+                ParserState::Idle => {
+                    if b == 0x1b {
+                        self.state = ParserState::Esc;
+                    }
+                }
+                ParserState::Esc => match b {
+                    b']' => {
+                        self.buf.clear();
+                        self.state = ParserState::InOsc;
+                    }
+                    0x1b => {
+                        // Stay in Esc.
+                    }
+                    _ => {
+                        self.state = ParserState::Idle;
+                    }
+                },
+                ParserState::InOsc => match b {
+                    0x07 => {
+                        if let Some(path) = parse_osc7_payload(&self.buf) {
+                            latest = Some(path);
+                        }
+                        self.buf.clear();
+                        self.state = ParserState::Idle;
+                    }
+                    0x1b => {
+                        self.state = ParserState::OscEsc;
+                    }
+                    _ => {
+                        self.buf.push(b);
+                        if self.buf.len() == 2 && self.buf.as_slice() != b"7;" {
+                            self.buf.clear();
+                            self.state = ParserState::IgnoreOsc;
+                        } else if self.buf.len() > MAX_OSC7_PAYLOAD_BYTES {
+                            self.buf.clear();
+                            self.state = ParserState::IgnoreOsc;
+                        }
+                    }
+                },
+                ParserState::OscEsc => match b {
+                    b'\\' => {
+                        if let Some(path) = parse_osc7_payload(&self.buf) {
+                            latest = Some(path);
+                        }
+                        self.buf.clear();
+                        self.state = ParserState::Idle;
+                    }
+                    b']' => {
+                        self.buf.clear();
+                        self.state = ParserState::InOsc;
+                    }
+                    0x1b => {
+                        // Stay in OscEsc.
+                    }
+                    _ => {
+                        self.buf.clear();
+                        self.state = ParserState::Idle;
+                    }
+                },
+                ParserState::IgnoreOsc => match b {
+                    0x07 => {
+                        self.state = ParserState::Idle;
+                    }
+                    0x1b => {
+                        self.state = ParserState::IgnoreOscEsc;
+                    }
+                    _ => {}
+                },
+                ParserState::IgnoreOscEsc => match b {
+                    b'\\' => {
+                        self.state = ParserState::Idle;
+                    }
+                    b']' => {
+                        self.buf.clear();
+                        self.state = ParserState::InOsc;
+                    }
+                    0x1b => {
+                        // Stay in IgnoreOscEsc.
+                    }
+                    _ => {
+                        self.state = ParserState::Idle;
+                    }
+                },
+            }
+        }
+
+        latest
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_osc7_payload(payload: &[u8]) -> Option<String> {
+    let rest = payload.strip_prefix(b"7;")?;
+    let uri = std::str::from_utf8(rest).ok()?;
+    let after_scheme = uri.strip_prefix("file://")?;
+    let slash_idx = after_scheme.find('/')?;
+    let raw_path = &after_scheme[slash_idx..];
+    let decoded = percent_decode_utf8(raw_path)?;
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
     }
 }

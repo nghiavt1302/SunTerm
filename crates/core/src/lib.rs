@@ -3,8 +3,8 @@ pub mod session;
 
 pub use models::{
     default_highlight_rules, AccentColor, AuthMethod, ForwardType, Group, HighlightRule, Host,
-    HostExtraConfig, HostViewMode, KnownHost, LocalEditor, LoginScriptStep, PortForwardRule,
-    Protocol, Snippet, SshKeyMeta, Tag, TerminalPrefs,
+    HostEnvironment, HostExtraConfig, HostViewMode, KnownHost, LocalEditor, LoginScriptStep,
+    PortForwardRule, Protocol, Snippet, SshKeyMeta, Tag, TerminalPrefs,
 };
 pub use session::{
     CoreError, CoreResult, SessionBackend, SessionEvent, SessionId, SessionState, SessionTarget,
@@ -192,5 +192,11 @@ mod tests {
         assert_eq!(prefs.font_size_x10, 90);
         prefs.set_font_size_px(15.5);
         assert_eq!(prefs.font_size_x10, 155);
+        assert!(prefs.confirm_close_active_ssh);
+
+        let extra: HostExtraConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(extra.environment, HostEnvironment::None);
+        assert_eq!(HostEnvironment::Production.badge(), Some("PROD"));
+        assert!(HostEnvironment::Production.color_hex().is_some());
     }
 }
